@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>X4 Mod Manager</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0b0e14;--panel:#121722;--panel2:#171e2c;--garis:#232c3d;--teks:#e6ebf4;--redup:#8a96ab;
+  --aksen:#4cc9f0;--aksen-teks:#04141c;--aksen-lembut:#4cc9f01a;--hijau:#3ddc97;--kuning:#f4b860;--merah:#ff6b6b;
+  --bayang:0 10px 30px #0006;color-scheme:dark}
+:root[data-tema=terang]{--bg:#f3f5f9;--panel:#fff;--panel2:#f7f9fc;--garis:#e2e7ef;--teks:#172033;--redup:#647189;
+  --aksen:#0a7ea4;--aksen-teks:#fff;--aksen-lembut:#0a7ea414;--hijau:#16875a;--kuning:#a86a08;--merah:#c93c3c;
+  --bayang:0 8px 24px #1720331a;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--teks);font:14px/1.45 Inter,"Fira Sans",system-ui,sans-serif;display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+button,input{font:inherit;color:inherit}
+svg{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+:focus-visible{outline:2px solid var(--aksen);outline-offset:2px}
+
+aside{position:sticky;top:0;height:100vh;background:var(--panel);border-right:1px solid var(--garis);display:flex;flex-direction:column;padding:20px 14px;gap:4px}
+.merek{display:flex;align-items:center;gap:11px;padding:0 8px 22px}
+.merek svg{width:34px;height:34px;color:var(--aksen);stroke-width:1.5}
+.merek b{display:block;font-size:17px;letter-spacing:.14em}
+.merek small{color:var(--redup);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+.nav{display:flex;align-items:center;gap:11px;border:0;background:none;text-align:left;padding:10px 12px;border-radius:10px;color:var(--redup);cursor:pointer}
+.nav:hover{background:var(--panel2);color:var(--teks)}
+.nav.aktif{background:var(--aksen-lembut);color:var(--aksen);font-weight:600}
+.nav span{flex:1}
+.nav em{font-style:normal;font-size:11px;background:var(--garis);color:var(--teks);border-radius:99px;padding:1px 8px}
+.kaki{margin-top:auto;display:flex;flex-direction:column;gap:8px}
+.lampu{display:flex;align-items:center;gap:9px;padding:9px 12px;border:1px solid var(--garis);border-radius:10px;font-size:12px;color:var(--redup)}
+.lampu i{width:8px;height:8px;border-radius:50%;background:var(--hijau);box-shadow:0 0 8px var(--hijau)}
+.lampu.jalan i{background:var(--kuning);box-shadow:0 0 8px var(--kuning)}
+
+main{padding:28px 32px 90px;max-width:1180px;width:100%}
+h1{margin:0;font-size:24px;letter-spacing:-.01em}
+.sub{margin:4px 0 22px;color:var(--redup)}
+.kepala{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+
+.tombol{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 14px;border-radius:9px;border:1px solid var(--garis);background:var(--panel2);cursor:pointer;text-decoration:none;color:var(--teks);white-space:nowrap;transition:.15s}
+.tombol:hover{border-color:var(--aksen)}
+.tombol.utama{background:var(--aksen);border-color:var(--aksen);color:var(--aksen-teks);font-weight:600}
+.tombol.utama:hover{filter:brightness(1.1)}
+.tombol.bahaya{color:var(--merah)}.tombol.bahaya:hover{border-color:var(--merah);background:#ff6b6b14}
+.tombol.pejal{background:var(--merah);border-color:var(--merah);color:#fff;font-weight:600}
+.tombol.ikon{padding:7px}
+
+.statistik{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+.stat{text-align:left;background:var(--panel);border:1px solid var(--garis);border-radius:14px;padding:14px 16px;cursor:pointer;transition:.15s}
+.stat:hover{transform:translateY(-2px);box-shadow:var(--bayang)}
+.stat.aktif{border-color:var(--aksen);background:linear-gradient(160deg,var(--aksen-lembut),var(--panel) 70%)}
+.stat b{display:block;font-size:26px;font-variant-numeric:tabular-nums}
+.stat span{color:var(--redup);font-size:12px}
+.stat.hijau b{color:var(--hijau)}.stat.kuning b{color:var(--kuning)}.stat.merah b{color:var(--merah)}
+
+.alat{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;align-items:center}
+.cari{flex:1;min-width:220px;display:flex;align-items:center;gap:9px;background:var(--panel);border:1px solid var(--garis);border-radius:10px;padding:0 12px;color:var(--redup)}
+.cari:focus-within{border-color:var(--aksen)}
+.cari input{flex:1;border:0;background:none;outline:0;padding:10px 0;color:var(--teks)}
+.hitung{color:var(--redup);font-size:12px}
+.saringkat{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.kat{border:1px solid var(--garis);background:var(--panel);border-radius:99px;padding:5px 12px;font-size:12px;cursor:pointer;color:var(--redup)}
+.kat:hover{color:var(--teks);border-color:var(--aksen)}
+.kat.aktif{background:var(--aksen);border-color:var(--aksen);color:var(--aksen-teks);font-weight:600}
+.grup{display:flex;align-items:center;gap:10px;margin:22px 0 8px;flex-wrap:wrap}
+.grup h2{margin:0;font-size:15px;flex:1}
+.grup h2 button{border:0;background:none;padding:0;cursor:pointer;font-weight:700}
+.grup .tombol{padding:4px 10px;font-size:12px}
+select,dialog input{font:inherit;color:var(--teks);background:var(--panel2);border:1px solid var(--garis);border-radius:9px;padding:8px 10px}
+dialog input{width:100%;margin-top:14px}
+
+.kartu{background:var(--panel);border:1px solid var(--garis);border-radius:14px;overflow:hidden}
+.baris{display:flex;align-items:center;gap:14px;padding:12px 16px;border-top:1px solid var(--garis)}
+.baris:first-child{border-top:0}
+.baris:hover{background:var(--panel2)}
+.avatar{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;font-weight:700;font-size:13px;flex:none;
+  background:hsl(var(--h) 60% 50%/.17);color:hsl(var(--h) 70% 68%)}
+:root[data-tema=terang] .avatar{color:hsl(var(--h) 65% 32%)}
+.isi{flex:1;min-width:0}
+.nama{font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.meta{color:var(--redup);font-size:12px;overflow-wrap:anywhere}
+.mati .avatar,.mati .nama>span:first-child,.mati .meta{opacity:.45}
+.lencana{font-size:11px;font-weight:600;border-radius:99px;padding:1px 9px;background:var(--garis);color:var(--redup);border:0;white-space:nowrap}
+button.lencana{cursor:pointer}button.lencana:hover{color:var(--aksen)}
+.lencana.merah{background:#ff6b6b22;color:var(--merah)}
+.lencana.hijau{background:#3ddc9722;color:var(--hijau)}
+.lencana.biru{background:var(--aksen-lembut);color:var(--aksen)}
+.versi{font:12px ui-monospace,"Fira Code",monospace;color:var(--redup);min-width:52px;text-align:right}
+.kolom{width:112px;flex:none;font-size:12px;text-decoration:none;color:var(--teks)}
+.kolom small{display:block;color:var(--redup);font-size:10px;text-transform:uppercase;letter-spacing:.06em}
+.kolom b{display:block;font:600 12px ui-monospace,"Fira Code",monospace;overflow-wrap:anywhere}
+.kolom span{color:var(--redup)}
+a.kolom:hover b{color:var(--aksen);text-decoration:underline}
+.aksi{display:flex;gap:6px}
+.galat{color:var(--merah);font-size:12px;margin-top:3px}
+.rinci{padding:4px 16px 14px 122px;background:var(--panel2);font-size:12px}
+.rinci h4{margin:10px 0 6px;color:var(--redup);font-weight:600;text-transform:uppercase;letter-spacing:.06em;font-size:10px}
+.cip{display:inline-block;margin:0 6px 6px 0;padding:3px 10px;border-radius:7px;background:var(--panel);border:1px solid var(--garis)}
+
+.geser{appearance:none;width:36px;height:20px;border-radius:99px;background:var(--garis);position:relative;cursor:pointer;flex:none;margin:0;transition:.2s}
+.geser:after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:.2s;box-shadow:0 1px 3px #0006}
+.geser:checked{background:var(--aksen)}
+.geser:checked:after{left:19px}
+.pilih{width:17px;height:17px;accent-color:var(--aksen)}
+
+.kosong{text-align:center;padding:54px 20px;color:var(--redup);border:1px dashed var(--garis);border-radius:16px}
+.kosong svg{width:42px;height:42px;color:var(--aksen);stroke-width:1.3;margin-bottom:10px}
+.kosong b{display:block;color:var(--teks);font-size:16px;margin-bottom:4px}
+.kosong .tombol{margin-top:16px}
+.panah{color:var(--aksen)}
+.teksinput{background:var(--panel2);border:1px solid var(--garis);border-radius:9px;padding:7px 11px;width:min(340px,100%)}
+.judulbagian{margin:26px 0 10px;font-size:15px}
+.peringatan{display:flex;gap:10px;align-items:center;background:#f4b86018;border:1px solid #f4b86055;color:var(--kuning);border-radius:12px;padding:11px 14px;margin-bottom:18px}
+
+dialog{background:var(--panel);color:var(--teks);border:1px solid var(--garis);border-radius:16px;box-shadow:var(--bayang);width:min(430px,92vw);padding:22px}
+dialog::backdrop{background:#05080dbb;backdrop-filter:blur(3px)}
+dialog h3{margin:0 0 8px;font-size:17px}
+.bisaklik{cursor:pointer}
+.judulmod{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+.judulmod:hover{color:var(--aksen)}
+.rinci .teks{white-space:pre-wrap;overflow-wrap:anywhere;max-width:80ch}
+.rinci .panjang{max-height:260px;overflow:auto;border:1px solid var(--garis);border-radius:9px;padding:10px 12px}
+dialog p{margin:0;color:var(--redup);white-space:pre-wrap;max-height:40vh;overflow:auto;overflow-wrap:anywhere}
+dialog div{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
+
+#toast{position:fixed;right:20px;bottom:20px;width:min(420px,90vw);background:var(--panel2);border:1px solid var(--garis);border-left:4px solid var(--hijau);border-radius:12px;box-shadow:var(--bayang);padding:13px 16px;display:none;gap:12px;z-index:5}
+#toast.galat-toast{border-left-color:var(--merah)}
+#toast pre{margin:0;flex:1;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 inherit;max-height:30vh;overflow:auto}
+#toast button{border:0;background:none;cursor:pointer;color:var(--redup);align-self:flex-start;padding:0}
+#sibuk{position:fixed;inset:0;background:#05080d88;display:none;place-items:center;z-index:10}
+#sibuk div{display:flex;align-items:center;gap:14px;background:var(--panel);border:1px solid var(--garis);border-radius:14px;padding:18px 24px;box-shadow:var(--bayang)}
+#sibuk i{width:22px;height:22px;border:3px solid var(--garis);border-top-color:var(--aksen);border-radius:50%;animation:putar .8s linear infinite}
+@keyframes putar{to{transform:rotate(1turn)}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s!important}}
+
+@media (max-width:820px){
+  body{display:block}
+  aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--garis);padding:12px}
+  .merek{width:100%;padding:0 4px 8px}.kaki{margin:0 0 0 auto;flex-direction:row}
+  main{padding:18px 14px 80px}
+  .statistik{grid-template-columns:repeat(2,1fr)}
+  .baris{flex-wrap:wrap}.isi{flex-basis:60%}.kolom{width:auto;flex:1}.rinci{padding-left:16px}
+}
+</style></head><body>
+<aside>
+  <div class="merek" id="merek"><div><b>X4MOD</b><small>Mod Manager</small></div></div>
+  <nav id="nav" style="display:contents"></nav>
+  <div class="kaki" id="kaki"></div>
+</aside>
+<main id="isi"></main>
+<div id="toast" role="status"><pre></pre></div>
+<div id="sibuk"><div><i></i><span></span></div></div>
+<dialog id="tanya"><h3></h3><p></p><div></div></dialog>
+<script>
+const TOKEN="__TOKEN__";
+let K={mods:[],punya_lama:[],dicopot:[],game:false,unduhan:""}, tab="mod", cari="", saring="semua", renc=null, lewat=[], upd=null, sibuk=false, cad=null;
+const terbuka=new Set(), lipat=new Set(), rincian={}, ketikan={};
+let kat="", berkelompok=localStorage.getItem("berkelompok")=="1";
+const $=s=>document.querySelector(s);
+const IKON={
+  hex:"M12 2l8.7 5v10L12 22l-8.700-5V7zM8 9l8 6M16 9l-8 6",
+  mod:"M4 6h16M4 12h16M4 18h16",pasang:"M12 3v12m0 0l-4-4m4 4l4-4M5 21h14",
+  update:"M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6",dicopot:"M3 7h18M5 7v13h14V7M8 3h8l1 4H7zM10 12h4",
+  kait:"M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.500 1.500M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1.500-1.500",
+  cadang:"M4 7h16v13H4zM4 7l2-4h12l2 4M9 12h6",
+  cari:"M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5",lama:"M3 12a9 9 0 1 0 3-6.7M3 4v6h6M12 8v4l3 2",
+  copot:"M9 12h6M5 7v13h14V7M3 7h18M9 3h6",hapus:"M4 7h16M10 11v6M14 11v6M6 7l1 14h10l1-14M9 7V4h6v3",
+  luar:"M14 4h6v6M20 4l-9 9M19 14v6H4V5h6",cek:"M5 12l5 5 9-11",tema:"M20 14.500A8 8 0 0 1 9.500 4 8 8 0 1 0 20 14.500z",
+  keluar:"M9 4H5v16h4M15 8l4 4-4 4M19 12H9",awas:"M12 3l10 18H2zM12 10v5M12 18v.01",tutup:"M6 6l12 12M18 6L6 18"};
+function ikon(n){const s=document.createElementNS("http://www.w3.org/2000/svg","svg");s.setAttribute("viewBox","0 0 24 24");s.setAttribute("aria-hidden","true");
+  const p=document.createElementNS(s.namespaceURI,"path");p.setAttribute("d",IKON[n]);s.append(p);return s}
+function el(tag,attr={},...anak){const e=document.createElement(tag);
+  for(const[k,v]of Object.entries(attr)){if(k.startsWith("on"))e[k]=v;else if(v!==false&&v!=null)e.setAttribute(k,v===true?"":v)}
+  e.append(...anak.filter(a=>a!=null&&a!==false));return e}
+const tombol=(teks,gambarIkon,aksi,kelas="")=>el("button",{type:"button",class:"tombol "+kelas,onclick:aksi,title:teks,"aria-label":teks},
+  gambarIkon?ikon(gambarIkon):null,kelas.includes("ikon")?null:teks);
+const kosong=(gambarIkon,judul,teks,aksi)=>el("div",{class:"kosong"},ikon(gambarIkon),el("b",{},judul),teks,aksi?el("div",{},aksi):null);
+const kepala=(judul,teks,kanan)=>el("div",{class:"kepala"},el("div",{},el("h1",{},judul),el("p",{class:"sub"},teks)),kanan);
+
+function tanya(judul,teks,ya,bahaya){
+  const d=$("#tanya");d.querySelector("h3").textContent=judul;d.querySelector("p").textContent=teks;
+  return new Promise(beres=>{let hasil=false;
+    d.querySelector("div").replaceChildren(tombol("Cancel",null,()=>d.close()),tombol(ya,null,()=>{hasil=true;d.close()},bahaya?"pejal":"utama"));
+    d.onclose=()=>beres(hasil);d.showModal();d.querySelector("button").focus()})}
+
+let jamToast;
+function pesan(teks,galat){const t=$("#toast");clearTimeout(jamToast);
+  if(!teks){t.style.display="none";return}
+  t.className=galat?"galat-toast":"";t.style.display="flex";
+  t.replaceChildren(el("pre",{},teks),el("button",{type:"button","aria-label":"close",onclick:()=>pesan()},ikon("tutup")));
+  if(!galat)jamToast=setTimeout(pesan,6000)}
+
+async function api(nama,data={}){
+  const r=await fetch("/"+nama,{method:"POST",headers:{"X-Token":TOKEN},body:JSON.stringify(data)});
+  const h=await r.json();
+  if(r.status==404)h.error="Server and page versions differ. Close and reopen X4 Mod Manager.";
+  h.log=h.log||"";return h}
+async function jalankan(nama,data,tunggu){
+  if(sibuk)return null;sibuk=true;
+  const jeda=setTimeout(()=>{$("#sibuk").style.display="grid";$("#sibuk span").textContent=tunggu||"Working…"},200);
+  try{const h=await api(nama,data);pesan(h.error||(nama=="rencana"||nama=="cek"?"":h.log.trim()),!!h.error);return h.error?null:h}
+  catch(e){pesan("The server is not responding. Open X4 Mod Manager again."+"\n"+e,true);return null}
+  finally{sibuk=false;clearTimeout(jeda);$("#sibuk").style.display="none"}}
+async function segarkan(){
+  try{const h=await api("keadaan");if(h.error)return pesan(h.error,true);K=h;
+    Object.keys(rincian).forEach(k=>delete rincian[k]);gambar();terbuka.forEach(muatRincian)}
+  catch(e){pesan("The server is not responding."+"\n"+e,true)}}
+const buang=daftar=>{if(upd)upd.update=upd.update.filter(u=>!daftar.includes(u.folder))};
+async function ubah(nama,data){const h=await jalankan(nama,data);
+  if(h&&["lepas","balik","hapus"].includes(nama))buang([data.mod]);
+  await segarkan();return h}
+
+function isian(judul,teks,nilai,petunjuk,lain){
+  const d=$("#tanya");d.querySelector("h3").textContent=judul;
+  const masuk=el("input",{value:nilai,placeholder:petunjuk,"aria-label":judul});
+  d.querySelector("p").replaceChildren(teks,masuk);
+  return new Promise(beres=>{let hasil=null;
+    const pilih=v=>{hasil=v;d.close()};
+    d.querySelector("div").replaceChildren(tombol("Cancel",null,()=>d.close()),
+      ...(lain?[tombol(lain[0],null,()=>pilih(lain[1]))]:[]),tombol("Save",null,()=>pilih(masuk.value.trim()),"utama"));
+    masuk.onkeydown=e=>{if(e.key=="Enter"){e.preventDefault();pilih(masuk.value.trim())}};
+    d.onclose=()=>beres(hasil);d.showModal();masuk.focus();masuk.select()})}
+
+async function ubahKaitan(folder){
+  const m=K.mods.find(a=>a.folder==folder)||{folder,nama:folder};
+  const v=await isian("Nexus link",
+    `${m.nama}\n`+"Paste the correct Nexus page URL. If this mod is not on Nexus, choose “Never check”.",
+    m.nx_id?`https://www.nexusmods.com/x4foundations/mods/${Number(m.nx_id)}`:"",
+    "https://www.nexusmods.com/x4foundations/mods/…",["Never check","0"]);
+  if(!v)return;
+  const h=await jalankan("kait",{mod:folder,nexus:v},"Linking…");
+  if(h){
+    delete rincian[folder];
+    if(upd){upd.update=upd.update.filter(u=>u.folder!=folder);upd.tak_dikenal=upd.tak_dikenal.filter(f=>f!=folder)}
+    await segarkan();
+    pesan(h.awas||(v=="0"?`${folder}: will no longer be checked.`:"Link saved. Click “Check Nexus” to check it."),!!h.awas)}}
+
+async function ubahUnduhan(){
+  const v=await isian("Download folder","The folder that holds your mod zip or 7z files.",K.unduhan,"/home/…");
+  if(!v)return;
+  if(await jalankan("unduhan",{folder:v})){renc=null;lewat=[];await segarkan()}}
+
+const pakai=m=>m.dipakai.length?`\n\n${"Required by"} ${m.dipakai.length} mod: ${m.dipakai.join(", ")}`:"";
+async function hapus(folder,catatan=""){
+  if(await tanya("Delete permanently?",`${folder} and all its backups will be deleted. This cannot be undone.`+catatan,"Delete permanently",true))ubah("hapus",{mod:folder})}
+
+function warna(s){let h=0;for(const c of s)h=(h*31+c.charCodeAt(0))%360;return h}
+const singkatan=s=>(s.replace(/^[^:]{0,14}:\s*|^\[[^\]]*\]\s*/,"").match(/[A-Za-z0-9]+/g)||["?"]).slice(0,2).map(k=>k[0]).join("").toUpperCase();
+const avatar=(nama,kunci)=>el("div",{class:"avatar",style:`--h:${warna(kunci||nama)}`,"aria-hidden":"true"},singkatan(nama));
+
+function tgl(s){const d=new Date(String(s).replaceAll(".","-"));
+  return !s?"—":isNaN(d)?s:d.toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"})}
+const kolom=(judul,versi,tanggal,href)=>el(href?"a":"div",{class:"kolom",href,target:href&&"_blank",rel:href&&"noreferrer",title:href&&"Open the Nexus page"},
+  el("small",{},judul),el("b",{},versi||"—"),el("span",{},tanggal));
+
+async function muatRincian(folder){
+  if(rincian[folder]&&!rincian[folder].error&&!rincian[folder].catatan)return;
+  rincian[folder]={memuat:true};
+  try{rincian[folder]=await api("detail",{mod:folder})}catch(e){rincian[folder]={error:String(e)}}
+  if(!terbuka.has(folder))return;if(tab=="mod")isiDaftar();else if(tab=="update")gambar()}
+function bukaTutup(m){
+  if(terbuka.has(m.folder))terbuka.delete(m.folder);else{terbuka.add(m.folder);muatRincian(m.folder)}
+  isiDaftar();document.querySelector(`[data-mod="${CSS.escape(m.folder)}"]`)?.focus()}
+
+function isiRincian(m){
+  const d=rincian[m.folder],bagian=(judul,...isi)=>[el("h4",{},judul),...isi];
+  const teks=s=>el("div",{class:"teks"},s);
+  if(!d||d.memuat)return[teks("Loading details…")];
+  if(d.error)return[teks(d.error)];
+  const fungsi=d.ringkasan||d.deskripsi;
+  return[...bagian("What it does",teks(fungsi||"The author wrote no description.")),
+    ...(d.ringkasan&&d.deskripsi&&d.deskripsi!=d.ringkasan&&d.deskripsi!=m.nama?bagian("Description in the mod file",teks(d.deskripsi)):[]),
+    ...(d.bidang.length?bagian("Parts of the game it touches",...d.bidang.map(b=>el("span",{class:"cip"},b))):[]),
+    ...(d.lengkap?bagian("Full description from Nexus",el("div",{class:"teks panjang",tabindex:"0"},d.lengkap)):[]),
+    ...(d.readme&&!d.lengkap?bagian("README",el("div",{class:"teks panjang",tabindex:"0"},d.readme)):[]),
+    ...(d.catatan?[teks(d.catatan)]:[]),
+    m.nx_id?el("p",{},el("a",{href:`https://www.nexusmods.com/x4foundations/mods/${Number(m.nx_id)}`,target:"_blank",rel:"noreferrer"},"Open the Nexus page")):null].filter(Boolean)}
+
+// baris di tab Update yang bisa diklik untuk melihat detail mod
+function barisRinci(folder,depan,isi,kanan){
+  const m=K.mods.find(a=>a.folder==folder)||{folder,nama:folder},buka=terbuka.has(folder);
+  const klik=()=>{if(terbuka.has(folder))terbuka.delete(folder);else{terbuka.add(folder);muatRincian(folder)}
+    gambar();document.querySelector(`[data-mod="${CSS.escape(folder)}"]`)?.focus()};
+  const baris=el("div",{class:"baris"},depan,
+    el("div",{class:"isi bisaklik",title:(m.deskripsi?m.deskripsi+"\n\n":"")+"Click for details",onclick:e=>{if(!e.target.closest("button"))klik()}},
+      el("div",{class:"nama"},el("button",{type:"button",class:"judulmod","data-mod":folder,"aria-expanded":String(buka),onclick:klik},m.nama+(buka?" ▴":" ▾")),isi[0]),
+      ...isi.slice(1)),...kanan);
+  return buka?[baris,el("div",{class:"rinci"},...isiRincian(m))]:[baris]}
+
+function barisMod(m){
+  const buka=terbuka.has(m.folder),adaDep=m.butuh.length||m.dipakai.length;
+  const saklar=el("input",{type:"checkbox",class:"geser",checked:m.aktif,"aria-label":"Enable "+m.nama,onchange:async e=>{
+    const mau=e.target.checked;
+    if(!mau&&m.dipakai.length&&!await tanya("Disable this mod?",m.nama+pakai(m),"Disable",true)){e.target.checked=true;return}
+    ubah("aktif",{mod:m.folder,aktif:mau})}});
+  const baris=el("div",{class:"baris"+(m.aktif?"":" mati")},saklar,avatar(m.nama,m.penulis),
+    el("div",{class:"isi bisaklik",title:(m.deskripsi?m.deskripsi+"\n\n":"")+"Click for details",
+        onclick:e=>{if(!e.target.closest("button"))bukaTutup(m)}},
+      el("div",{class:"nama"},el("button",{type:"button",class:"judulmod","data-mod":m.folder,"aria-expanded":String(buka),onclick:()=>bukaTutup(m)},m.nama+(buka?" ▴":" ▾")),m.dlc?el("span",{class:"lencana biru"},"DLC"):null,
+        m.aktif?null:el("span",{class:"lencana"},"Disabled"),
+        m.dlc?null:el("button",{type:"button",class:"lencana",title:"Change category",onclick:()=>ubahKategori(m)},m.kategori),
+        adaDep?el("button",{type:"button",class:"lencana",onclick:()=>bukaTutup(m)},
+          `needs ${m.butuh.length} · used by ${m.dipakai.length}`):null),
+      el("div",{class:"meta"},[m.penulis,m.folder].filter(Boolean).join(" · ")),
+      ...m.masalah.map(x=>el("div",{class:"galat"},"⚠ "+x))),
+    kolom("Installed",m.versi,tgl(m.tanggal)),
+    m.dlc?kolom("Nexus","",""):kolom("Nexus",m.nx&&m.nx.versi,m.nx?tgl(m.nx.tanggal):m.nx_id===0?"ignored":m.nx_id?"not fetched":"not linked",
+      m.nx_id?`https://www.nexusmods.com/x4foundations/mods/${Number(m.nx_id)}?tab=files`:null),
+    m.dlc?el("div",{class:"aksi",style:"width:140px"}):el("div",{class:"aksi",style:"width:140px;justify-content:flex-end"},
+      tombol("Nexus link","kait",()=>ubahKaitan(m.folder),"ikon"),
+      K.punya_lama.includes(m.folder)?tombol("Restore previous version","lama",async()=>{
+        if(await tanya("Restore previous version?",m.folder+" will be replaced with the previous backup.","Restore"))ubah("balik",{mod:m.folder})},"ikon"):null,
+      tombol("Uninstall (restorable)","copot",async()=>{
+        if(await tanya("Uninstall this mod?",`${m.nama} will be moved to backup.`+pakai(m),"Uninstall"))ubah("lepas",{mod:m.folder})},"ikon"),
+      tombol("Delete permanently","hapus",()=>hapus(m.folder,pakai(m)),"ikon bahaya")));
+  if(!buka)return[baris];
+  const cip=(judul,d)=>d.length?[el("h4",{},judul),...d.map(t=>el("span",{class:"cip"},t))]:[];
+  return[baris,el("div",{class:"rinci"},...isiRincian(m),...cip("Needs",m.butuh.map(b=>b.nama+(b.opsional?" (optional)":""))),...cip("Used by",m.dipakai))]}
+
+const SARING={semua:m=>true,aktif:m=>m.aktif,mati:m=>!m.aktif,masalah:m=>m.masalah.length};
+async function ubahKategori(m){
+  const d=$("#tanya");d.querySelector("h3").textContent="Change category";
+  const masuk=el("input",{list:"daftarkat",value:m.kategori=="Uncategorized"?"":m.kategori,maxlength:40,"aria-label":"Category"});
+  d.querySelector("p").replaceChildren(m.nama+"\n"+"Pick or type a category. Leave empty to follow Nexus.",masuk,
+    el("datalist",{id:"daftarkat"},...[...new Set(K.mods.filter(a=>!a.dlc&&a.kategori!="Uncategorized").map(a=>a.kategori))].sort().map(k=>el("option",{value:k}))));
+  let simpan=false;
+  d.querySelector("div").replaceChildren(tombol("Cancel",null,()=>d.close()),tombol("Save",null,()=>{simpan=true;d.close()},"utama"));
+  masuk.onfocus=()=>masuk.select();
+  d.onclose=()=>{if(simpan)ubah("kategori",{mod:m.folder,nama:masuk.value})};d.showModal();masuk.focus()}
+
+async function banyak(nama,isi,mau){
+  const sasaran=isi.filter(m=>!m.dlc&&m.aktif!=mau),dipilih=new Set(sasaran.map(m=>m.folder));
+  if(!sasaran.length)return pesan("Nothing to change.");
+  const kena=mau?[]:[...new Set(sasaran.flatMap(m=>m.dipakai))].filter(f=>!dipilih.has(f)&&(K.mods.find(a=>a.folder==f)||{}).aktif);
+  const aksi=mau?"Enable":"Disable";
+  if(!await tanya(`${aksi} ${sasaran.length} mod?`,`${"Category"}: ${nama}`+(kena.length?"\n\n"+`${kena.length} mods outside this selection need them and will break`+": "+kena.join(", "):""),aksi,!mau))return;
+  ubah("aktif_banyak",{mods:[...dipilih],aktif:mau})}
+
+function grupkan(d){
+  const g={};d.forEach(m=>(g[m.kategori]=g[m.kategori]||[]).push(m));
+  return Object.keys(g).sort().flatMap(n=>{const tutup=lipat.has(n),dlc=n=="DLC";
+    return[el("div",{class:"grup"},el("h2",{},el("button",{type:"button","aria-expanded":String(!tutup),onclick:()=>{tutup?lipat.delete(n):lipat.add(n);isiDaftar()}},`${tutup?"▸":"▾"} ${n} (${g[n].length})`)),
+      dlc?null:tombol("Enable all",null,()=>banyak(n,g[n],true)),dlc?null:tombol("Disable all",null,()=>banyak(n,g[n],false))),
+      tutup?null:el("div",{class:"kartu"},...g[n].flatMap(barisMod))].filter(Boolean)})}
+
+function isiDaftar(){
+  const q=cari.toLowerCase(),d=K.mods.filter(m=>SARING[saring](m)&&(!kat||m.kategori==kat)&&(m.nama+" "+m.folder+" "+m.penulis).toLowerCase().includes(q));
+  $("#hitung").textContent=`${d.length} ${"of"} ${K.mods.length}`;
+  if(!d.length)return $("#daftar").replaceChildren(kosong("cari","No matches","Try another word or filter."));
+  $("#daftar").replaceChildren(...(berkelompok?grupkan(d):[el("div",{class:"kartu"},...d.flatMap(barisMod))]))}
+
+function saringKategori(){
+  const n={};K.mods.forEach(m=>n[m.kategori]=(n[m.kategori]||0)+1);
+  if(kat&&!n[kat])kat="";
+  const cip=(id,label)=>el("button",{type:"button",class:"kat"+(kat==id?" aktif":""),"aria-pressed":String(kat==id),onclick:()=>{kat=id;gambar()}},label);
+  return el("div",{class:"saringkat"},cip("","All categories"),...Object.keys(n).sort().map(k=>cip(k,`${k} ${n[k]}`)))}
+
+function halamanMod(i){
+  const kartu=(id,label,kelas)=>el("button",{type:"button",class:`stat ${kelas} ${saring==id?"aktif":""}`,onclick:()=>{saring=id;gambar()}},
+    el("b",{},String(K.mods.filter(SARING[id]).length)),el("span",{},label));
+  i.append(kepala("Installed mods","Enable, disable or uninstall mods.",
+      tombol("Fetch Nexus data","update",async()=>{const h=await jalankan("cek",{},"Fetching Nexus data, a few seconds to a minute…");if(h){upd=h;await segarkan()}},"utama")),
+    el("div",{class:"statistik"},kartu("semua","All mods & DLC",""),kartu("aktif","Enabled","hijau"),kartu("mati","Disabled","kuning"),
+      kartu("masalah","Problems","merah")),
+    el("div",{class:"alat"},el("label",{class:"cari"},ikon("cari"),el("input",{type:"search",placeholder:"Search name, folder or author…",value:cari,"aria-label":"Search mods",oninput:e=>{cari=e.target.value;isiDaftar()}})),
+      tombol(berkelompok?"List view":"Group by category","mod",()=>{berkelompok=!berkelompok;localStorage.setItem("berkelompok",berkelompok?"1":"0");gambar()}),
+      el("span",{class:"hitung",id:"hitung"})),
+    saringKategori(),el("div",{id:"daftar"}));
+  isiDaftar()}
+
+async function pindai(){const h=await jalankan("rencana",{},"Scanning Downloads…");if(h){renc=h.rencana;lewat=h.lewat;gambar()}}
+function daftarLewat(i){
+  if(!lewat.length)return;
+  i.append(el("h2",{class:"judulbagian"},`${"Skipped"} (${lewat.length})`),
+    el("p",{class:"sub"},"Use Install anyway to reinstall, downgrade or switch to another fork."),
+    el("div",{class:"kartu"},...lewat.map(r=>el("div",{class:"baris"},avatar(r.nama||r.folder),
+      el("div",{class:"isi"},el("div",{class:"nama"},r.nama||r.folder),el("div",{class:"meta"},r.arsip),el("div",{class:"meta"},r.alasan)),
+      el("div",{class:"versi"},r.baru),
+      tombol("Install anyway",null,async()=>{
+        if(!await tanya("Install anyway?",`The installed ${r.folder} will be replaced with ${r.arsip}. The old version is kept as a backup.`,"Install"))return;
+        if(await jalankan("paksa",{folder:r.folder,arsip:r.arsip},"Installing…")){buang([r.folder]);renc=null;lewat=[];await segarkan()}})))))}
+function halamanPasang(i){
+  i.append(kepala("Install & update","Download mod zip or 7z files to Downloads, then scan.",tombol("Scan Downloads","cari",pindai,"utama")));
+  i.append(el("p",{class:"sub"},"Download folder: "+K.unduhan+"  ",
+    el("button",{type:"button",class:"lencana",onclick:ubahUnduhan},"Change folder")));
+  if(!renc)return i.append(kosong("pasang","Not scanned yet","New mods and versions will appear here."));
+  if(!renc.length){i.append(kosong("cek","Nothing new","No new mods or versions in Downloads."));return daftarLewat(i)}
+  i.append(el("div",{class:"kartu"},...renc.map(r=>el("label",{class:"baris"},
+      el("input",{type:"checkbox",class:"pilih",value:r.folder,checked:true}),avatar(r.nama||r.folder),
+      el("div",{class:"isi"},el("div",{class:"nama"},el("span",{},r.nama||r.folder),
+        el("span",{class:"lencana "+(r.lama==null?"hijau":"biru")},r.lama==null?"New":"Update")),el("div",{class:"meta"},r.arsip)),
+      el("div",{class:"versi"},r.lama==null?r.baru:`${r.lama} → ${r.baru}`)))),
+    el("p",{},tombol("Install selected","pasang",async()=>{
+      const f=[...document.querySelectorAll(".pilih:checked")].map(c=>c.value);
+      if(!f.length)return pesan("Nothing is selected.",true);
+      if(await jalankan("pasang",{folder:f},"Installing…")){buang(f);renc=null;lewat=[];await segarkan()}},"utama")))
+  daftarLewat(i)}
+
+async function cekUpdate(){const h=await jalankan("cek",{},"Fetching Nexus data, a few seconds to a minute…");if(h){upd=h;pesan();gambar()}}
+function halamanUpdate(i){
+  i.append(kepala("Update","Compare versions and file dates with Nexus Mods.",tombol("Check Nexus","update",cekUpdate,"utama")));
+  if(!upd)return i.append(kosong("update","Not checked yet","Click “Check Nexus” to see which mods have newer files."));
+  const namaMod=f=>(K.mods.find(m=>m.folder==f)||{}).nama||f;
+  i.append(upd.update.length?el("div",{class:"kartu"},...upd.update.flatMap(u=>barisRinci(u.folder,avatar(namaMod(u.folder)),
+      [el("span",{class:"lencana "+(u.pasti?"hijau":"merah")},u.pasti?"confirmed":"unconfirmed"),
+        u.pasti?"":el("div",{class:"meta"},u.status=="asing"
+          ?"contents match no file on that page (edited locally, or linked to the wrong page)"
+          :"Nexus has no content list for the newest file yet"),
+        el("div",{class:"meta"},`${"Installed"} ${u.versi} (${u.lokal})  `,el("span",{class:"panah"},"→"),`  Nexus ${u.baru} (${u.tanggal})`)],
+      [el("a",{class:"tombol utama",href:`https://www.nexusmods.com/x4foundations/mods/${Number(u.id)}?tab=files`,target:"_blank",rel:"noreferrer"},ikon("luar"),"Download"),
+        tombol("Nexus link","kait",()=>ubahKaitan(u.folder),"ikon"),
+        tombol("Checked","cek",async()=>{if(await jalankan("tandai",{mod:u.folder},"Marking…")){upd.update=upd.update.filter(a=>a!==u);gambar()}})])))
+    :kosong("cek","All up to date","No newer files for the linked mods."));
+  if(upd.tak_dikenal.length)i.append(el("h2",{class:"judulbagian"},`${"Not linked to Nexus"} (${upd.tak_dikenal.length})`),
+    el("p",{class:"sub"},"Paste the Nexus page URL to include it. Enter 0 to ignore."),
+    el("div",{class:"kartu"},...upd.tak_dikenal.flatMap(f=>{
+      const masuk=el("input",{class:"teksinput",placeholder:"https://www.nexusmods.com/x4foundations/mods/…","aria-label":"Nexus URL "+f,oninput:e=>{ketikan[f]=e.target.value}});
+      masuk.value=ketikan[f]||"";
+      return barisRinci(f,null,[null,el("div",{class:"meta"},f)],[masuk,
+        tombol("Link",null,async()=>{const h=await jalankan("kait",{mod:f,nexus:masuk.value.trim()},"Linking…");if(h){delete ketikan[f];upd.tak_dikenal=upd.tak_dikenal.filter(a=>a!==f);await segarkan();if(h.awas)pesan(h.awas,true)}}),
+        el("a",{class:"tombol",href:"https://www.nexusmods.com/games/x4foundations/mods?keyword="+encodeURIComponent(namaMod(f)),target:"_blank",rel:"noreferrer"},ikon("cari"),"Search Nexus")])})))}
+
+function halamanDicopot(i){
+  i.append(kepala("Uninstalled","Uninstalled mods can be restored here."));
+  i.append(K.dicopot.length?el("div",{class:"kartu"},...K.dicopot.map(c=>el("div",{class:"baris"},avatar(c.folder),
+      el("div",{class:"isi"},el("div",{class:"nama"},c.folder),el("div",{class:"meta"},c.nama)),
+      tombol("Restore","lama",()=>ubah("pulihkan",{nama:c.nama})),tombol("Delete permanently","hapus",()=>hapus(c.folder),"ikon bahaya"))))
+    :kosong("dicopot","Empty","No uninstalled mods."))}
+
+async function muatCadangan(){
+  try{const h=await api("cadangan");if(h.error)return pesan(h.error,true);cad=h;if(tab=="cadang")gambar()}
+  catch(e){pesan("The server is not responding.\n"+e,true)}}
+const ukuran=b=>b>=1e9?(b/1e9).toFixed(2)+" GB":(b/1e6).toFixed(1)+" MB";
+
+async function pulihkanSave(b){
+  if(await tanya("Restore save games?",`${b.saves} files from ${new Date(b.tanggal).toLocaleString("en-GB")} will be put back. Saves with the same name are overwritten (a copy is kept first). Newer saves with other names are left alone.`,"Restore saves",true))
+    await jalankan("pulihkan_save",{path:b.path},"Restoring save games…")}
+
+async function buatCadangan(){
+  let folder=cad.tujuan;
+  for(;;){
+    const v=await isian("Back up mods and saves","Where do you want to save the backup? A new dated folder is created inside it. It holds your mods (without DLC), save games and station plans.",folder,"/home/…",cad.pemilih?["Browse…","?"]:null);
+    if(v==null||v=="")return;
+    if(v!="?"){folder=v;break}
+    try{const h=await api("pilih_folder",{awal:folder});if(h.error)return pesan(h.error,true);if(h.folder)folder=h.folder}catch(e){return pesan(String(e),true)}}
+  if(await jalankan("cadangkan",{folder},"Backing up your mods and save games…")){tab="cadang";await muatCadangan()}}
+
+async function pulihkanPenuh(b){
+  const d=$("#tanya");d.querySelector("h3").textContent="Restore this backup?";
+  d.querySelector("p").textContent=`${b.jumlah} mods from ${new Date(b.tanggal).toLocaleString("en-GB")} will be put back, with their on/off state.\n\nMods you replace can be brought back with “Restore previous version”.\n\nWhat about mods you installed after this backup?`;
+  const pilihan=await new Promise(beres=>{let p=null;const pilih=v=>{p=v;d.close()};
+    d.querySelector("div").replaceChildren(tombol("Cancel",null,()=>d.close()),tombol("Uninstall them",null,()=>pilih(true)),tombol("Keep them",null,()=>pilih(false),"utama"));
+    d.onclose=()=>beres(p);d.showModal();d.querySelector("button").focus()});
+  if(pilihan==null)return;
+  if(await jalankan("pulihkan_penuh",{path:b.path,buang:pilihan},"Restoring your mods…")){renc=null;upd=null;await segarkan()}}
+
+function halamanCadangan(i){
+  i.append(kepala("Backups","Save a copy of your mods and save games and put them back when something breaks.",tombol("Back up mods and saves","cadang",()=>cad&&buatCadangan(),"utama")));
+  if(!cad){muatCadangan();return i.append(kosong("cadang","Loading…",""))}
+  i.append(cad.daftar.length?el("div",{class:"kartu"},...cad.daftar.map(b=>el("div",{class:"baris"},
+      el("div",{class:"isi"},el("div",{class:"nama"},new Date(b.tanggal).toLocaleString("en-GB",{dateStyle:"medium",timeStyle:"short"})),
+        el("div",{class:"meta"},`${b.jumlah} mods · ${b.saves?b.saves+" save files":"no save games"} · ${ukuran(b.ukuran)}`),el("div",{class:"meta"},b.path)),
+      tombol("Restore mods","lama",()=>pulihkanPenuh(b)),
+      b.saves?tombol("Restore saves","lama",()=>pulihkanSave(b)):null,
+      tombol("Delete backup","hapus",async()=>{if(await tanya("Delete this backup?",b.path,"Delete backup",true)&&await jalankan("hapus_cadangan",{path:b.path},"Deleting…"))await muatCadangan()},"ikon bahaya"))))
+    :kosong("cadang","No backups yet","Click “Back up mods and saves” to make the first one."))}
+
+const HALAMAN={mod:[()=>"Mod",halamanMod,()=>K.mods.length],pasang:[()=>"Install",halamanPasang,()=>renc&&renc.length],
+  update:[()=>"Update",halamanUpdate,()=>upd&&upd.update.length],dicopot:[()=>"Uninstalled",halamanDicopot,()=>K.dicopot.length],
+  cadang:[()=>"Backups",halamanCadangan,()=>cad&&cad.daftar.length]};
+function gambar(){
+  $("#nav").replaceChildren(...Object.entries(HALAMAN).map(([id,[label,,jumlah]])=>el("button",{type:"button",class:"nav"+(tab==id?" aktif":""),
+    "aria-current":tab==id?"page":false,onclick:()=>{tab=id;pesan();gambar();scrollTo(0,0)}},ikon(id),el("span",{},label()),jumlah()?el("em",{},String(jumlah())):null)));
+  $("#kaki").replaceChildren(el("div",{class:"lampu"+(K.game?" jalan":"")},el("i"),K.game?"X4 is running":"X4 is not running"),
+    el("button",{type:"button",class:"nav",onclick:gantiTema},ikon("tema"),el("span",{},"Switch theme")),
+    el("button",{type:"button",class:"nav",onclick:async()=>{await api("keluar");document.body.style.display="block";document.body.replaceChildren(kosong("cek","X4 Mod Manager is closed","You can close this tab."))}},ikon("keluar"),el("span",{},"Quit")));
+  const i=$("#isi");i.replaceChildren();
+  if(K.game)i.append(el("div",{class:"peringatan"},ikon("awas"),"X4 is running. Close the game before changing mods."));
+  HALAMAN[tab][1](i)}
+
+function gantiTema(){const t=document.documentElement.dataset.tema=="terang"?"gelap":"terang";document.documentElement.dataset.tema=t;localStorage.setItem("tema",t)}
+document.documentElement.dataset.tema=localStorage.getItem("tema")||"gelap";
+$("#merek").prepend(ikon("hex"));
+gambar();segarkan();
+</script></body></html>

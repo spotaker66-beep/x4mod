@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.tmp
+# data pribadi dan file mod jangan ikut
+nexus.json
+nexus-cache.json
+kategori.json
+*.zip
+*.7z
+*.rar
+*.xml
+*.cat
+*.dat

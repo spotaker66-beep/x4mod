@@ -1,0 +1,1623 @@
+#!/usr/bin/env -S python3 -I
+"""x4mod - install, roll back and update X4 Foundations mods."""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("X4MOD_CONFIG", HOME / ".config/x4mod"))
+BACKUP = Path(os.environ.get("X4MOD_BACKUP", HOME / "X4-mod-backup"))
+PETA = CONFIG / "nexus.json"
+API = "https://api.nexusmods.com/v2/graphql"
+ARSIP = (".zip", ".7z", ".rar")
+BERLAKU = ("MAIN", "UPDATE", "OPTIONAL")
+SERENTAK = 6  # permintaan ke Nexus yang berjalan bersamaan
+
+
+def baca_json(f):
+    """Untuk data yang bisa dibuat ulang: berkas yang rusak dianggap kosong."""
+    try:
+        data = json.loads(f.read_text()) if f.exists() else {}
+    except (ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+# ---------------------------------------------------------------- deteksi lokasi
+
+def akar_steam():
+    """Folder instalasi Steam yang ada (deb, biasa, flatpak, snap), tanpa duplikat."""
+    calon = (".steam/debian-installation", ".local/share/Steam", ".steam/steam", ".steam/root",
+             ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+             "snap/steam/common/.local/share/Steam")
+    return list(dict.fromkeys((HOME / c).resolve() for c in calon if (HOME / c).is_dir()))
+
+
+def pustaka_steam():
+    hasil = []
+    for akar in akar_steam():
+        hasil.append(akar)
+        f = akar / "steamapps/libraryfolders.vdf"
+        if f.is_file():
+            isi = f.read_text(errors="replace")
+            hasil += [Path(p) for p in re.findall(r'"path"\s+"([^"]+)"', isi)]
+    return list(dict.fromkeys(p.resolve() for p in hasil if p.is_dir()))
+
+
+def folder_dari_shortcut():
+    """Folder X4 yang ditambahkan ke Steam sebagai non-Steam game."""
+    for akar in akar_steam():
+        for f in akar.glob("userdata/*/config/shortcuts.vdf"):
+            for p in re.findall(rb'\x01[Ee]xe\x00"?([^\x00"]*X4(?:\.exe)?)"?\x00', f.read_bytes()):
+                yield Path(p.decode(errors="replace")).parent
+
+
+def cari_game():
+    calon = list(folder_dari_shortcut())
+    calon += [p / "steamapps/common/X4 Foundations" for p in pustaka_steam()]
+    calon += [HOME / "Games/X4 Foundations", HOME / "GOG Games/X4 Foundations",
+              HOME / "Games/Heroic/X4 Foundations"]
+    for d in calon:
+        if (d / "X4.exe").is_file() or (d / "X4").is_file() or (d / "extensions").is_dir():
+            return d
+    return None
+
+
+def cari_profil():
+    """content.xml profil yang paling baru dipakai (versi Proton maupun native)."""
+    folder = list(HOME.glob(".config/EgoSoft/X4/*/"))
+    for p in pustaka_steam():
+        folder += p.glob("steamapps/compatdata/*/pfx/drive_c/users/steamuser/*Documents/Egosoft/X4/*/")
+
+    def terakhir(d):
+        return max((f.stat().st_mtime for f in (d / "config.xml", d / "content.xml") if f.is_file()), default=0)
+
+    # "My Documents" di prefix Proton hanya tautan ke "Documents"
+    folder = list(dict.fromkeys(d.resolve() for d in folder if terakhir(d)))
+    return max(folder, key=terakhir) / "content.xml" if folder else None
+
+
+def cari_downloads():
+    f = HOME / ".config/user-dirs.dirs"
+    if f.is_file():
+        m = re.search(r'^XDG_DOWNLOAD_DIR="(.+)"', f.read_text(errors="replace"), re.M)
+        if m:
+            d = Path(m[1].replace("$HOME", str(HOME)))
+            if d.is_dir() and d != HOME:
+                return d
+    return HOME / "Downloads"
+
+
+def baca_lokasi():
+    return baca_json(CONFIG / "lokasi.json")
+
+
+def tentukan(env, kunci, cari):
+    """Urutan: variabel lingkungan, pengaturan tersimpan, deteksi otomatis."""
+    nilai = os.environ.get(env) or baca_lokasi().get(kunci)
+    if nilai:
+        return Path(nilai).expanduser()
+    return cari()
+
+
+def cari_extensions():
+    game = cari_game()
+    return (game or HOME / "Games/X4 Foundations") / "extensions"
+
+
+EXT = tentukan("X4MOD_EXT", "extensions", cari_extensions)
+PROFIL = tentukan("X4MOD_PROFIL", "profil", cari_profil)
+DOWNLOADS = tentukan("X4MOD_DOWNLOADS", "downloads", cari_downloads)
+
+
+def info(xml_bytes):
+    """Baca content.xml; None kalau bukan content.xml mod X4."""
+    try:
+        r = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return None
+    if r.tag != "content":
+        return None
+    return {k: (r.get(k) or "") for k in ("id", "name", "version", "date", "author")}
+
+
+def pastikan_ada_game():
+    if not EXT.is_dir() and EXT.parent.is_dir():
+        EXT.mkdir()  # game yang belum pernah diberi mod
+    if not EXT.is_dir():
+        sys.exit(f"Mod folder not found: {EXT}\nPoint to the game: x4mod where --game <X4 folder>")
+
+
+def terpasang():
+    pastikan_ada_game()
+    hasil = {}
+    for d in sorted(EXT.iterdir()):
+        f = d / "content.xml"
+        if d.name.startswith("ego_") or not f.is_file():
+            continue
+        try:
+            i = info(f.read_bytes())
+        except OSError:
+            continue
+        if i:
+            hasil[d.name] = i
+    return hasil
+
+
+def tulis_json(f, data):
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+    tmp.replace(f)
+
+
+def baca_peta():
+    """Link Nexus tidak bisa dibuat ulang seluruhnya, jadi berkas rusak disisihkan, bukan ditimpa."""
+    if not PETA.exists():
+        return {}
+    try:
+        peta = json.loads(PETA.read_text())
+    except ValueError:
+        peta = None
+    if isinstance(peta, dict) and all(isinstance(v, dict) for v in peta.values()):
+        return peta
+    rusak = PETA.with_name(f"{PETA.name}.damaged-{stempel()}")
+    PETA.replace(rusak)
+    print(f"Warning: the Nexus links file was damaged. It was kept as {rusak}", file=sys.stderr)
+    return {}
+
+
+def tulis_peta(peta):
+    PETA.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PETA.with_suffix(".tmp")
+    tmp.write_text(json.dumps(peta, indent=1, sort_keys=True))
+    tmp.replace(PETA)
+
+
+def norm_versi(v):
+    return re.sub(r"[^0-9a-z]", "", v.lower()).lstrip("0")
+
+
+def stempel():
+    return dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+@contextlib.contextmanager
+def kunci():
+    """Hanya satu x4mod (terminal atau tampilan) yang boleh mengubah sesuatu pada satu waktu."""
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG / "lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("Another x4mod is busy (the interface or a terminal). Try again when it has finished.")
+        yield
+
+
+def game_jalan():
+    for f in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            argumen = f.read_bytes().decode(errors="replace").split("\0")
+        except OSError:
+            continue
+        nama = [x.replace("\\", "/").rsplit("/", 1)[-1] for x in argumen]
+        if nama[0] == "X4" or any(n.lower() == "x4.exe" for n in nama):
+            return True
+    return False
+
+
+def setuju(pertanyaan):
+    try:
+        return input(pertanyaan + " [y/N] ").strip().lower() == "y"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def pastikan_game_mati():
+    if game_jalan():
+        sys.exit("X4 is still running. Close the game first.")
+
+
+def nama_folder_aman(nama):
+    if not nama or nama in (".", "..") or "/" in nama or "\\" in nama:
+        sys.exit("Invalid folder name" + f": {nama!r}")
+    return nama
+
+
+# ---------------------------------------------------------------- aktif / dependensi
+
+def file_profil():
+    """content.xml profil game, tempat X4 menyimpan status aktif/nonaktif."""
+    return PROFIL
+
+
+def status_profil():
+    f = file_profil()
+    if not f or not f.exists():
+        return {}
+    try:
+        akar = ET.parse(f).getroot()
+    except ET.ParseError:
+        return {}
+    return {e.get("id"): e.get("enabled") != "false" for e in akar.findall("extension")}
+
+
+def baca_kategori():
+    """Kategori yang diatur sendiri; menimpa kategori dari Nexus."""
+    return baca_json(PETA.with_name("kategori.json"))
+
+
+def atur_kategori(folder, nama):
+    kategori = baca_kategori()
+    if nama:
+        kategori[folder] = nama
+    else:
+        kategori.pop(folder, None)
+    tulis_json(PETA.with_name("kategori.json"), kategori)
+
+
+def deskripsi_mod(r):
+    """Penjelasan dari content.xml; teks bahasa Inggris (44) didahulukan."""
+    teks = next((t.get("description") for t in r.findall("text")
+                 if t.get("language") == "44" and t.get("description")), None)
+    return teks_polos(teks or r.get("description") or "")
+
+
+def teks_polos(s):
+    """Buang tanda BBCode/HTML dari penjelasan mod, sisakan teks biasa."""
+    s = html.unescape(s or "").replace("\r", "")
+    s = re.sub(r"\n?<br\s*/?>", "\n", s)
+    s = re.sub(r"(?is)\[(img|youtube|video)[^\]]*\].*?\[/\1\]", "", s)
+    s = re.sub(r"(?i)\[\*\]", "• ", s)
+    s = re.sub(r"(?i)\[/?(b|i|u|s|url|size|color|font|center|left|right|quote|code|list|h\d|heading|line|spoiler|table|tr|td|indent|email|youtube)(=[^\]]*)?\]", "", s)
+    s = re.sub(r"</?[a-zA-Z][^<>]*>", "", s)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(b.strip() for b in s.split("\n"))).strip()
+
+
+BIDANG = {
+    "aiscripts": "Ship behaviour (AI)",
+    "md": "Missions, events and game logic",
+    "libraries": "Game data: wares, ships, economy, effects",
+    "assets": "Ship, station or equipment assets",
+    "maps": "Galaxy map",
+    "ui": "User interface",
+    "t": "In-game text",
+    "sfx": "Sound",
+    "voice": "Voice",
+    "cutscenes": "Videos or cutscenes",
+}
+
+
+def bidang_mod(folder):
+    """Bagian game yang disentuh mod, dari folder biasa maupun isi arsip .cat."""
+    akar, ada = EXT / folder, set()
+    for p in akar.iterdir():
+        if p.is_dir():
+            ada.add(p.name.lower())
+        elif p.suffix.lower() == ".cat":
+            for baris in p.read_text(errors="replace").splitlines():
+                if "/" in baris:
+                    ada.add(baris.split("/", 1)[0].lower())
+    return [BIDANG[k] for k in BIDANG if k in ada]
+
+
+def detail_mod(folder):
+    """Semua keterangan tentang fungsi satu mod."""
+    akar = EXT / nama_folder_aman(folder)
+    if not (akar / "content.xml").is_file():
+        sys.exit("Not an installed mod" + f": {folder}")
+    baca = next((p for p in sorted(akar.iterdir()) if p.is_file() and p.name.lower().startswith("readme")), None)
+    hasil = dict(deskripsi=deskripsi_mod(ET.fromstring((akar / "content.xml").read_bytes())),
+                 bidang=bidang_mod(folder), ringkasan="", lengkap="", catatan="",
+                 readme=baca.read_bytes()[:4000].decode("utf-8", "replace").strip() if baca else "")
+    nx_id = baca_peta().get(folder, {}).get("id")
+    if nx_id:
+        try:
+            m = tanya_nexus(f"query{{mod(gameId:2659,modId:{int(nx_id)}){{summary description}}}}")["mod"]
+            hasil.update(ringkasan=teks_polos(m["summary"]), lengkap=teks_polos(m["description"])[:6000])
+        except SystemExit as e:
+            hasil["catatan"] = str(e)
+    return hasil
+
+
+def daftar_mod():
+    """Semua extension (termasuk DLC) dengan status dan masalah dependensinya."""
+    pastikan_ada_game()
+    profil = status_profil()
+    peta, cache, manual = baca_peta(), baca_cache(), baca_kategori()
+    mods = {}
+    for d in sorted(EXT.iterdir(), key=lambda p: p.name.lower()):
+        f = d / "content.xml"
+        if not f.is_file():
+            continue
+        try:
+            r = ET.fromstring(f.read_bytes())
+        except (ET.ParseError, OSError):
+            continue
+        mid = r.get("id") or d.name
+        bawaan = r.get("enabled") not in ("false", "0")
+        nx_id = peta.get(d.name, {}).get("id")
+        mods[d.name] = dict(
+            tanggal=r.get("date") or "", nx_id=nx_id, nx=cache.get(str(nx_id)),
+            kategori=("DLC" if d.name.startswith("ego_") else manual.get(d.name)
+                      or (cache.get(str(nx_id)) or {}).get("kategori") or "Uncategorized"),
+            folder=d.name, id=mid, nama=r.get("name") or d.name,
+            versi=r.get("version") or "", penulis=r.get("author") or "",
+            dlc=d.name.startswith("ego_"), aktif=profil.get(mid, bawaan),
+            butuh=[dict(id=x.get("id"), nama=x.get("name") or x.get("id"),
+                        versi=x.get("version") or "", opsional=x.get("optional") == "true")
+                   for x in r.findall("dependency") if x.get("id")],
+            deskripsi=deskripsi_mod(r)[:400], masalah=[], dipakai=[])
+    per_id = {}
+    for m in mods.values():
+        per_id.setdefault(m["id"], []).append(m)
+    for m in mods.values():
+        if len(per_id[m["id"]]) > 1:
+            m["masalah"].append("Duplicate ID with " + ", ".join(
+                x["folder"] for x in per_id[m["id"]] if x is not m))
+        for b in m["butuh"]:
+            if b["opsional"]:
+                continue
+            target = per_id.get(b["id"], [])
+            for t in target:
+                t["dipakai"].append(m["folder"])
+            if not m["aktif"]:
+                continue
+            if not target:
+                m["masalah"].append(f"needs {b['nama']} (not installed)")
+            elif not any(t["aktif"] for t in target):
+                m["masalah"].append(f"needs {b['nama']} (disabled)")
+            else:
+                v = max((int(t["versi"]) for t in target if t["versi"].isdigit()), default=None)
+                if v is not None and b["versi"].isdigit() and v < int(b["versi"]):
+                    m["masalah"].append(f"needs {b['nama']} version {b['versi']}, installed {v}")
+    return mods
+
+
+def atur_aktif(folders, aktif):
+    pastikan_game_mati()
+    semua = daftar_mod()
+    for folder in folders:
+        if folder not in semua:
+            sys.exit("Not an installed mod" + f": {folder}")
+    f = file_profil()
+    if not f:
+        sys.exit("Game profile content.xml not found")
+    if f.exists() and f.stat().st_size:
+        try:
+            akar = ET.parse(f).getroot()
+        except ET.ParseError:
+            sys.exit(f"The game profile content.xml is damaged, left unchanged: {f}")
+        salinan = BACKUP / "_profil" / f"content-{stempel()}.xml"
+        salinan.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, salinan)
+    else:
+        akar = ET.Element("content")
+    ada = {x.get("id"): x for x in akar.findall("extension")}
+    for folder in folders:
+        mid = semua[folder]["id"]
+        e = ada.get(mid)
+        if e is None:
+            e = ada[mid] = ET.SubElement(akar, "extension", id=mid)
+        e.set("enabled", "true" if aktif else "false")
+    ET.indent(akar)
+    tmp = f.with_suffix(".tmp")
+    ET.ElementTree(akar).write(tmp, encoding="utf-8", xml_declaration=True)
+    tmp.replace(f)
+    apa = folders[0] if len(folders) == 1 else f"{len(folders)} mod"
+    print(f"{apa}: " + ("enabled" if aktif else "disabled"))
+
+
+def cmd_deps(args):
+    bermasalah = [m for m in daftar_mod().values() if m["masalah"]]
+    print("Mods with problems" + f": {len(bermasalah)}")
+    for m in bermasalah:
+        print(f"  {m['folder']}")
+        for x in m["masalah"]:
+            print(f"      {x}")
+
+
+def cmd_aktif(args):
+    atur_aktif([nama_folder_aman(args.mod)], args.aktif)
+
+
+def cmd_kategori(args):
+    mods = daftar_mod()
+    if args.mod and args.nama is not None:
+        if args.mod not in mods:
+            sys.exit("Not an installed mod" + f": {args.mod}")
+        atur_kategori(args.mod, args.nama.strip())
+        print(f"{args.mod}: {args.nama.strip() or 'back to the Nexus category'}")
+        return
+    if args.mod in mods:
+        print(f"{args.mod}: {mods[args.mod]['kategori']}")
+        return
+    grup = {}
+    for m in mods.values():
+        nama = m["kategori"]
+        grup.setdefault(nama, []).append(m["folder"])
+    for nama, isi in sorted(grup.items()):
+        if args.mod:
+            if args.mod.lower() == nama.lower():
+                print("\n".join(isi))
+        else:
+            print(f"{len(isi):4}  {nama}")
+
+
+def cmd_gui(args):
+    gui = HOME / ".local/share/x4mod/gui.py"
+    os.execv(sys.executable, [sys.executable, "-I", str(gui)])
+
+
+# ---------------------------------------------------------------- pasang
+
+def akar_mod(arsip):
+    """Folder-folder di dalam arsip yang berisi content.xml (hanya yang terluar)."""
+    r = subprocess.run(["7z", "l", "-slt", "-p", "--", str(arsip)],
+                       capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        return None
+    isi = r.stdout.split("\n----------\n", 1)[-1]
+    calon = []
+    for baris in isi.splitlines():
+        if baris.startswith("Path = "):
+            p = baris[7:]
+            bagian = p.replace("\\", "/").split("/")
+            if ".." in bagian:
+                return None  # arsip yang mencoba menulis ke luar folder mod ditolak seluruhnya
+            if bagian[-1].lower() == "content.xml":
+                x = subprocess.run(["7z", "x", "-so", "-spd", "-p", "--", str(arsip), p], capture_output=True)
+                if x.returncode == 0 and info(x.stdout):
+                    calon.append(bagian[:-1])
+    calon.sort(key=len)
+    akar = []
+    for c in calon:
+        if not any(c[:len(a)] == a for a in akar):
+            akar.append(c)
+    return akar
+
+
+def rapikan_nama(tujuan):
+    """Zip buatan Windows bisa memakai "\\" sebagai pemisah; di Linux itu jadi nama file, bukan folder."""
+    for p in [p for p in tujuan.rglob("*") if "\\" in p.name]:
+        bagian = [b for b in p.name.split("\\") if b not in ("", ".")]
+        if ".." in bagian:
+            raise OSError("unsafe path")
+        baru = p.parent.joinpath(*bagian)
+        if p.is_dir():
+            baru.mkdir(parents=True, exist_ok=True)
+        else:
+            baru.parent.mkdir(parents=True, exist_ok=True)
+            p.rename(baru)
+
+
+def dari_nama_file(arsip):
+    """Ambil ID dan versi dari nama file unduhan Nexus."""
+    s = arsip.stem
+    m = re.match(r"^.+ (\d+) (\S+) \d{4}-\d\d-\d\dT\d\d-\d\dZ \S+$", s)
+    if m:
+        return int(m[1]), m[2]
+    m = re.match(r"^.+?-(\d+)-.*-\d{9,}$", s)
+    if m:
+        return int(m[1]), None
+    return None, None
+
+
+def cmd_pasang(args):
+    pastikan_game_mati()
+    if args.file:
+        daftar = [Path(f).expanduser().resolve() for f in args.file]
+    else:
+        daftar = sorted((p for p in (DOWNLOADS.iterdir() if DOWNLOADS.is_dir() else [])
+                         if p.is_file() and p.suffix.lower() in ARSIP),
+                        key=lambda p: p.stat().st_mtime)
+    ada = terpasang()
+    per_id = {i["id"]: f for f, i in ada.items() if i["id"]}
+    BACKUP.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=BACKUP) as stg:
+        rencana = {}  # folder -> data; arsip yang lebih baru menimpa
+        tersisih = []
+        halaman_lain = []
+        terhubung = baca_peta()
+        for n, arsip in enumerate(daftar):
+            akar = akar_mod(arsip)
+            if akar is None:
+                print("  SKIP" + f" {arsip.name}: " + "7z cannot read it")
+                continue
+            if not akar:
+                if args.file:
+                    print("  SKIP" + f" {arsip.name}: " + "no content.xml")
+                continue
+            tujuan = Path(stg) / str(n)
+            r = subprocess.run(["7z", "x", "-y", "-p", f"-o{tujuan}", "--", str(arsip)],
+                               capture_output=True, text=True, errors="replace")
+            if r.returncode != 0:
+                print("  SKIP" + f" {arsip.name}: " + "extraction failed")
+                continue
+            if any(p.is_symlink() for p in tujuan.rglob("*")):
+                print("  SKIP" + f" {arsip.name}: " + "contains a symlink")
+                continue
+            temuan = []
+            try:
+                rapikan_nama(tujuan)
+                for a in akar:
+                    sumber = tujuan.joinpath(*a)
+                    xml = next((p for p in sumber.iterdir()
+                                if p.name.lower() == "content.xml"), None)
+                    i = info(xml.read_bytes()) if xml else None
+                    if not i:
+                        continue
+                    folder = per_id.get(i["id"]) or (a[-1] if a else i["id"])
+                    if not folder or folder in (".", "..") or "/" in folder or "\\" in folder or folder.startswith("_"):
+                        print("  SKIP" + f" {arsip.name}: "
+                              + "invalid mod folder name")
+                        continue
+                    temuan.append((folder, sumber, i))
+            except OSError as e:
+                # satu arsip bermasalah tidak boleh menghentikan yang lain
+                print("  SKIP" + f" {arsip.name}: " + f"cannot use this archive ({e})")
+                continue
+            nama = [t[0] for t in temuan]
+            if len(nama) != len(set(nama)):
+                print("  SKIP" + f" {arsip.name}: " + "contains several variants of one mod, install it manually")
+                continue
+            mod_id, versi_nexus = dari_nama_file(arsip)
+            for folder, sumber, i in temuan:
+                if folder.startswith("ego_"):
+                    continue
+                calon_ = dict(sumber=sumber, info=i, arsip=arsip.name,
+                              mod_id=mod_id, versi_nexus=versi_nexus)
+                id_halaman = terhubung.get(folder, {}).get("id")
+                if (not args.file and not args.paksa and folder in ada and mod_id and id_halaman
+                        and mod_id != id_halaman and norm_versi(i["version"]) != norm_versi(ada[folder]["version"])):
+                    halaman_lain.append((folder, calon_, id_halaman))
+                    continue
+                if folder in rencana:
+                    dulu = rencana[folder]
+                    if arsip_lebih_tua(i["version"], dulu["info"]["version"]):
+                        tersisih.append((folder, calon_, dulu["arsip"]))
+                        continue
+                    tersisih.append((folder, dulu, arsip.name))
+                rencana[folder] = calon_
+
+        kerja, dikenal = {}, {}
+        lewat = getattr(args, "lewat", [])
+
+        def catat(folder, d, alasan):
+            lewat.append(dict(folder=folder, nama=d["info"]["name"], baru=d["info"]["version"],
+                              arsip=d["arsip"], alasan=alasan))
+        for folder, d, id_halaman in halaman_lain:
+            print("  SKIP" + f" {folder}: {d['arsip']} " + f"is from Nexus page {d['mod_id']}, yours is linked to {id_halaman}")
+            catat(folder, d, f"From another Nexus page ({d['mod_id']}); the installed mod is linked to {id_halaman}")
+        for folder, d, pengganti in tersisih:
+            print("  SKIP" + f" {folder}: {d['arsip']} " + "superseded by" + f" {pengganti}")
+            catat(folder, d, "Another archive of the same mod takes precedence (higher version or newer download)"
+                  + f": {pengganti}")
+
+        for folder, d in sorted(rencana.items()):
+            baru = d["info"]["version"]
+            lama = ada[folder]["version"] if folder in ada else None
+            if lama is None and (EXT / folder).exists():
+                print("  SKIP" + f" {folder}: " + "folder exists but is not a recognised mod")
+                continue
+            id_lama = ada[folder]["id"] if folder in ada else ""
+            id_baru = d["info"]["id"]
+            if id_lama and id_baru and id_lama != id_baru and not args.paksa:
+                print("  SKIP" + f" {folder}: " + "folder holds a different mod"
+                      + f" (ID {id_lama} != {id_baru})")
+                catat(folder, d, f"Folder {folder} holds a mod with another ID ({id_lama}, not {id_baru})")
+                continue
+            if lama is None:
+                status = "NEW       " + f"{folder}  ({baru})"
+            elif norm_versi(lama) == norm_versi(baru):
+                if not args.paksa:
+                    print("  SAME      " + f"{folder}  ({baru}) "
+                          + "already installed, skipped" + f": {d['arsip']}")
+                    catat(folder, d, "This version number is already installed")
+                    if d["mod_id"]:
+                        dikenal[folder] = {"id": d["mod_id"], "versi": d["versi_nexus"],
+                                           "tanggal": dt.date.today().isoformat()}
+                    continue
+                status = "REINSTALL " + f"{folder}  ({baru})"
+            else:
+                lebih_tua = arsip_lebih_tua(baru, lama)
+                if lebih_tua and not args.paksa:
+                    print("  SKIP" + f" {folder}: " + "archive is older" + f" ({baru} < {lama})")
+                    catat(folder, d, "Its version number is lower than the installed one" + f" ({lama})")
+                    continue
+                status = f"UPDATE    {folder}  ({lama} -> {baru})"
+            print(f"  {status}\n            " + "from" + f" {d['arsip']}")
+            kerja[folder] = d
+
+        hanya = getattr(args, "hanya", None)
+        if hanya is not None:
+            kerja = {f: d for f, d in kerja.items() if f in hanya}
+        hasil = [dict(folder=f, nama=d["info"]["name"], baru=d["info"]["version"],
+                      lama=ada[f]["version"] if f in ada else None, arsip=d["arsip"])
+                 for f, d in kerja.items()]
+
+        if dikenal and not args.coba:
+            peta = baca_peta()
+            for folder, d in dikenal.items():
+                peta.setdefault(folder, d)
+            tulis_peta(peta)
+
+        if not kerja:
+            print("Nothing to install.")
+            return hasil
+        if args.coba:
+            print("(--dry-run: nothing changed)")
+            return hasil
+        if not args.ya and not setuju(f"Install {len(kerja)} mod(s)?"):
+            print("Cancelled.")
+            return
+
+        peta = baca_peta()
+        for folder, d in kerja.items():
+            target = EXT / folder
+            simpan = None
+            if target.exists():
+                simpan = BACKUP / folder / stempel()
+                simpan.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(target, simpan)
+            try:
+                shutil.move(d["sumber"], target)
+            except BaseException:
+                if target.exists():
+                    shutil.rmtree(target)
+                if simpan:
+                    shutil.move(simpan, target)
+                raise
+            if d["mod_id"]:
+                peta[folder] = {"id": d["mod_id"], "versi": d["versi_nexus"],
+                                "tanggal": dt.date.today().isoformat()}
+            elif folder in peta:
+                buang_catatan(peta[folder])
+            tulis_peta(peta)
+            print("  installed" + f": {folder}")
+        print("Done. Old versions are kept in" + f" {BACKUP}")
+        return hasil
+
+
+# ---------------------------------------------------------------- balik / lepas
+
+def singkirkan(folder):
+    tujuan = BACKUP / "_dibatalkan" / f"{folder}-{stempel()}"
+    tujuan.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(EXT / folder, tujuan)
+    return tujuan
+
+
+def buang_catatan(entri):
+    """Buang catatan tentang versi yang tadinya terpasang; hubungan ke Nexus tetap."""
+    for kunci in ("versi", "tanggal", "dilihat"):
+        entri.pop(kunci, None)
+
+
+def lupakan_versi(folder):
+    peta = baca_peta()
+    if folder in peta:
+        buang_catatan(peta[folder])
+        tulis_peta(peta)
+
+
+def cmd_balik(args):
+    pastikan_game_mati()
+    folder = nama_folder_aman(args.mod)
+    if folder.startswith(("ego_", "_", ".")):
+        sys.exit("Not an installed mod" + f": {folder}")
+    cadangan = sorted((BACKUP / folder).glob("*")) if (BACKUP / folder).is_dir() else []
+    if not cadangan:
+        sys.exit(f"No backup for {folder}. If it was just installed, use: x4mod remove {folder}")
+    if (EXT / folder).exists():
+        singkirkan(folder)
+    shutil.move(cadangan[-1], EXT / folder)
+    lupakan_versi(folder)
+    print(f"{folder} " + "restored from backup" + f" {cadangan[-1].name}")
+
+
+def cmd_lepas(args):
+    pastikan_game_mati()
+    folder = nama_folder_aman(args.mod)
+    if folder.startswith("ego_") or not (EXT / folder).is_dir():
+        sys.exit("Not an installed mod" + f": {folder}")
+    tujuan = singkirkan(folder)
+    lupakan_versi(folder)
+    print(f"{folder} " + "moved to" + f" {tujuan}")
+
+
+def cmd_hapus(args):
+    pastikan_game_mati()
+    folder = nama_folder_aman(args.mod)
+    if folder.startswith(("ego_", "_", ".")):
+        sys.exit("May not be deleted" + f": {folder}")
+    sasaran = [EXT / folder, BACKUP / folder]
+    sasaran += [d for d in (BACKUP / "_dibatalkan").glob("*") if d.name.rsplit("-", 3)[0] == folder]
+    sasaran = [d for d in sasaran if d.is_dir()]
+    if not sasaran:
+        sys.exit("Not found" + f": {folder}")
+    if not args.ya:
+        print("Will be PERMANENTLY deleted:")
+        for d in sasaran:
+            print(f"  {d}")
+        if not setuju("Continue?"):
+            print("Cancelled.")
+            return
+    for d in sasaran:
+        if d.is_symlink():
+            d.unlink()
+        else:
+            shutil.rmtree(d)
+    peta = baca_peta()
+    if peta.pop(folder, None) is not None:
+        tulis_peta(peta)
+    print(f"{folder} " + "permanently deleted")
+
+
+# ---------------------------------------------------------------- cadangan penuh
+
+def catatan_cadangan():
+    """Folder tujuan terakhir dan daftar cadangan penuh yang pernah dibuat."""
+    c = baca_json(CONFIG / "backups.json")
+    return dict(tujuan=c.get("tujuan") or str(BACKUP / "_full"), daftar=c.get("daftar", []))
+
+
+def info_cadangan(path):
+    """info.json sebuah cadangan penuh; None kalau folder itu bukan cadangan x4mod."""
+    i = baca_json(Path(path) / "info.json")
+    if not isinstance(i, dict) or not i.get("x4mod_backup"):
+        return None
+    mods = i.get("mods")
+    if not (isinstance(i.get("tanggal"), str) and isinstance(i.get("ukuran"), (int, float))
+            and isinstance(mods, dict) and all(isinstance(m, dict) for m in mods.values())):
+        return None
+    return i
+
+
+def daftar_cadangan_penuh():
+    c = catatan_cadangan()
+    calon = [Path(p) for p in c["daftar"]]
+    if Path(c["tujuan"]).is_dir():
+        calon += Path(c["tujuan"]).glob("x4mods-*")
+    hasil = {}
+    for p in calon:
+        i = None if p.name.endswith(".partial") else info_cadangan(p)
+        if i:
+            hasil[str(p.resolve())] = dict(path=str(p.resolve()), tanggal=i["tanggal"],
+                                           jumlah=len(i["mods"]), saves=i.get("saves", 0), ukuran=i["ukuran"])
+    return sorted(hasil.values(), key=lambda h: h["tanggal"], reverse=True)
+
+
+def ukuran_folder(d):
+    return sum(f.lstat().st_size for f in d.rglob("*") if f.is_file() or f.is_symlink())
+
+
+BAGIAN_SAVE = ("save", "constructionplan")  # save game dan rancangan stasiun, di folder profil
+
+
+def file_save(akar):
+    """File save game di bawah folder profil atau folder "saves" sebuah cadangan."""
+    return sorted(f for b in BAGIAN_SAVE for f in (akar / b).rglob("*") if f.is_file())
+
+
+def buat_cadangan(tujuan=None):
+    pastikan_ada_game()
+    c = catatan_cadangan()
+    tujuan = Path(str(tujuan or c["tujuan"]).strip()).expanduser()
+    if not tujuan.is_absolute():
+        sys.exit(f"Give a full folder path, not {str(tujuan)!r}")
+    tujuan = tujuan.resolve()
+    if tujuan == EXT.parent.resolve() or EXT.parent.resolve() in tujuan.parents:
+        sys.exit("Choose a folder outside the game folder")
+    mods = {f: m for f, m in daftar_mod().items() if not m["dlc"]}
+    if not mods:
+        sys.exit("There are no mods to back up")
+    ukuran = sum(ukuran_folder(EXT / f) for f in mods)
+    profil = PROFIL.parent if PROFIL and PROFIL.parent.is_dir() else None
+    saves = file_save(profil) if profil else []
+    if saves and game_jalan():
+        sys.exit("X4 is still running. Close the game first, so your save games are copied completely.")
+    ukuran_save = sum(f.stat().st_size for f in saves)
+    try:
+        tujuan.mkdir(parents=True, exist_ok=True)
+        kosong = shutil.disk_usage(tujuan).free
+    except OSError as e:
+        sys.exit(f"Cannot use that folder: {e}")
+    if kosong < (ukuran + ukuran_save) * 1.02 + 50e6:
+        sys.exit(f"Not enough space: {(ukuran + ukuran_save) / 1e9:.1f} GB needed, {kosong / 1e9:.1f} GB free")
+    hasil = tujuan / f"x4mods-{stempel()}"
+    sementara = hasil.with_name(hasil.name + ".partial")
+    try:
+        for f in mods:
+            shutil.copytree(EXT / f, sementara / "mods" / f, symlinks=True)
+        for f in saves:
+            salinan = sementara / "saves" / f.relative_to(profil)
+            salinan.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, salinan)
+        peta, kategori = baca_peta(), baca_kategori()
+        tulis_json(sementara / "info.json", dict(
+            x4mod_backup=True, tanggal=dt.datetime.now().isoformat(timespec="seconds"), ukuran=ukuran + ukuran_save,
+            saves=len(saves),
+            mods={f: dict(nama=m["nama"], versi=m["versi"], aktif=m["aktif"],
+                          nexus=peta.get(f), kategori=kategori.get(f)) for f, m in mods.items()}))
+        if PROFIL and PROFIL.exists():
+            shutil.copy2(PROFIL, sementara / "profile-content.xml")
+        sementara.rename(hasil)
+    except BaseException as e:
+        shutil.rmtree(sementara, ignore_errors=True)
+        if isinstance(e, (OSError, shutil.Error)):
+            sys.exit(f"Backup failed, nothing was saved: {str(e)[:300]}")
+        raise
+    tulis_json(CONFIG / "backups.json", dict(tujuan=str(tujuan), daftar=c["daftar"] + [str(hasil)]))
+    print(f"Backed up {len(mods)} mods and {len(saves)} save files ({(ukuran + ukuran_save) / 1e9:.2f} GB) to {hasil}")
+    lewat = sorted(d.name for d in EXT.iterdir()
+                   if d.is_dir() and not d.name.startswith("ego_") and d.name not in mods)
+    if lewat:
+        print(f"Not backed up (no readable content.xml): {', '.join(lewat)}")
+    return str(hasil)
+
+
+def sama_isi(a, b):
+    def sidik(d):
+        return {f.relative_to(d).as_posix(): (f.lstat().st_size, f.lstat().st_mtime)
+                for f in d.rglob("*") if f.is_file() or f.is_symlink()}
+    x, y = sidik(a), sidik(b)
+    # sistem berkas seperti NTFS atau exFAT membulatkan waktu
+    return x.keys() == y.keys() and all(x[k][0] == y[k][0] and abs(x[k][1] - y[k][1]) <= 2 for k in x)
+
+
+def pulihkan_cadangan(path, buang_lebih=False):
+    pastikan_game_mati()
+    pastikan_ada_game()
+    path = Path(path).expanduser().resolve()
+    i = info_cadangan(path)
+    if not i:
+        sys.exit(f"Not an x4mod backup: {path}")
+    for f in i["mods"]:
+        xml = path / "mods" / f / "content.xml"
+        if nama_folder_aman(f).startswith(("ego_", "_", ".")) or not xml.is_file() or not info(xml.read_bytes()):
+            sys.exit(f"This backup is damaged, nothing was changed ({f})")
+    perlu = [f for f in i["mods"] if not (EXT / f).is_dir() or not sama_isi(EXT / f, path / "mods" / f)]
+    BACKUP.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=BACKUP) as stg:
+        # salin semuanya dulu: kalau disk penuh atau salinan rusak, mod yang ada belum tersentuh
+        try:
+            for f in perlu:
+                shutil.copytree(path / "mods" / f, Path(stg) / f, symlinks=True)
+        except (OSError, shutil.Error) as e:
+            sys.exit(f"Restore failed, nothing was changed: {str(e)[:300]}")
+        for f in perlu:
+            if (EXT / f).exists():
+                simpan = BACKUP / f / stempel()
+                simpan.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(EXT / f, simpan)
+            shutil.move(Path(stg) / f, EXT / f)
+    lebih = [f for f in terpasang() if f not in i["mods"]]
+    if buang_lebih:
+        for f in lebih:
+            singkirkan(f)
+            lupakan_versi(f)
+    peta = baca_peta()
+    for f, m in i["mods"].items():
+        if m.get("nexus"):
+            peta[f] = m["nexus"]
+        elif f in perlu and f in peta:
+            buang_catatan(peta[f])
+        atur_kategori(f, m.get("kategori"))
+    tulis_peta(peta)
+    sekarang = daftar_mod()
+    for aktif in (True, False):
+        ubah = [f for f, m in i["mods"].items() if m.get("aktif") is aktif and sekarang[f]["aktif"] is not aktif]
+        if ubah and PROFIL:
+            atur_aktif(ubah, aktif)
+    pesan = f"Restored {len(perlu)} mods, {len(i['mods']) - len(perlu)} were already the same."
+    if lebih:
+        pesan += f" {len(lebih)} mods not in the backup were " + ("uninstalled (see Uninstalled)." if buang_lebih else "kept.")
+    print(pesan)
+
+
+def pulihkan_save(path):
+    """Kembalikan save game dari cadangan. Tidak pernah menghapus save yang lebih baru."""
+    pastikan_game_mati()
+    path = Path(path).expanduser().resolve()
+    if not info_cadangan(path):
+        sys.exit(f"Not an x4mod backup: {path}")
+    sumber = path / "saves"
+    ada = file_save(sumber)
+    if not ada:
+        sys.exit("This backup has no save games")
+    if not PROFIL or not PROFIL.parent.is_dir():
+        sys.exit("Game profile folder not found")
+    pasangan = [(f, PROFIL.parent / f.relative_to(sumber)) for f in ada]
+
+    def beda(a, b):
+        return (not b.is_file() or a.stat().st_size != b.stat().st_size
+                or abs(a.stat().st_mtime - b.stat().st_mtime) > 2)
+
+    perlu = [(a, b) for a, b in pasangan if beda(a, b)]
+    simpan = BACKUP / "_saves" / stempel()
+    sementara = []
+    try:
+        # amankan yang akan tertimpa dan salin semuanya dulu; baru kemudian tukar
+        for a, b in perlu:
+            if b.is_file():
+                lama = simpan / b.relative_to(PROFIL.parent)
+                lama.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(b, lama)
+        for a, b in perlu:
+            b.parent.mkdir(parents=True, exist_ok=True)
+            t = b.with_name(b.name + ".x4mod-tmp")
+            sementara.append((t, b))
+            shutil.copy2(a, t)
+    except OSError as e:
+        for t, _ in sementara:
+            t.unlink(missing_ok=True)
+        sys.exit(f"Restore failed, your save games were not changed: {e}")
+    for t, b in sementara:
+        t.replace(b)
+    print(f"Restored {len(perlu)} save files. Newer saves that are not in the backup were left alone.")
+    if simpan.is_dir():
+        print(f"The replaced files are kept in {simpan}")
+
+
+def hapus_cadangan(path):
+    path = Path(path).expanduser().resolve()
+    # hanya folder buatan x4mod yang boleh dihapus
+    if not path.name.startswith("x4mods-") or not info_cadangan(path):
+        sys.exit(f"Not an x4mod backup: {path}")
+    shutil.rmtree(path)
+    c = catatan_cadangan()
+    tulis_json(CONFIG / "backups.json", dict(tujuan=c["tujuan"], daftar=[p for p in c["daftar"] if p != str(path)]))
+    print(f"Backup deleted: {path.name}")
+
+
+def cmd_backup(args):
+    buat_cadangan(args.folder)
+
+
+def cmd_backups(args):
+    semua = daftar_cadangan_penuh()
+    print(f"Backups: {len(semua)}")
+    for b in semua:
+        print(f"  {b['tanggal']}  {b['jumlah']} mods  {b['saves']} save files  {b['ukuran'] / 1e9:.2f} GB\n      {b['path']}")
+
+
+def cmd_restore(args):
+    pertanyaan = ("Replace your save games with the ones in this backup?" if args.saves
+                  else "Replace your mods with the ones in this backup?")
+    if args.ya or setuju(pertanyaan):
+        if args.saves:
+            pulihkan_save(args.backup)
+        else:
+            pulihkan_cadangan(args.backup, args.buang)
+    else:
+        print("Cancelled.")
+
+
+# ---------------------------------------------------------------- arsip yang disimpan
+
+def md5_berkas(p):
+    h = hashlib.md5(usedforsecurity=False)
+    with open(p, "rb") as f:
+        for potong in iter(lambda: f.read(1 << 20), b""):
+            h.update(potong)
+    return h.hexdigest()
+
+
+def arsip_dikenal():
+    """Arsip di folder unduhan yang sidik jarinya (MD5) ada di Nexus: [(arsip, data file Nexus)]."""
+    daftar = [p for p in (DOWNLOADS.iterdir() if DOWNLOADS.is_dir() else [])
+              if p.is_file() and p.suffix.lower() in ARSIP]
+    lama, baru = baca_json(CONFIG / "md5-cache.json"), {}
+    for p in daftar:
+        st = p.stat()
+        c = lama.get(str(p))
+        baru[str(p)] = c if c and c[:2] == [st.st_size, st.st_mtime_ns] else [st.st_size, st.st_mtime_ns, md5_berkas(p), None]
+    tanya = sorted({c[2] for c in baru.values() if not c[3]})
+    ketemu = {}
+    for n in range(0, len(tanya), 50):
+        data = tanya_nexus("query($m:[String!]!){fileHashes(md5s:$m){md5 gameId modFile{fileId modId name version date category}}}",
+                           {"m": tanya[n:n + 50]})
+        ketemu.update((h["md5"], h["modFile"]) for h in data["fileHashes"] if h["gameId"] == 2659 and h["modFile"])
+    for c in baru.values():
+        c[3] = c[3] or ketemu.get(c[2])
+    tulis_json(CONFIG / "md5-cache.json", baru)
+    return [(Path(p), c[3]) for p, c in baru.items() if c[3]]
+
+
+def isi_arsip(arsip):
+    """{path huruf kecil: ukuran} untuk semua file di dalam arsip."""
+    r = subprocess.run(["7z", "l", "-slt", "-p", "--", str(arsip)], capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        return {}
+    hasil = {}
+    for blok in r.stdout.split("\n----------\n", 1)[-1].split("\n\n"):
+        d = dict(b.split(" = ", 1) for b in blok.splitlines() if " = " in b)
+        if "Path" in d and d.get("Folder") != "+" and not d.get("Attributes", "").startswith("D"):
+            hasil[d["Path"].replace("\\", "/").lower()] = int(d.get("Size") or 0)
+    return hasil
+
+
+def terbukti_dari_arsip(folders):
+    """{folder: data file Nexus} untuk mod yang isinya persis sama dengan arsip yang masih disimpan."""
+    sidik = {}
+    for f in folders:
+        akar = EXT / f
+        sidik[frozenset((p.relative_to(akar).as_posix().lower(), p.stat().st_size)
+                        for p in akar.rglob("*") if p.is_file())] = f
+    hasil = {}
+    for arsip, data in arsip_dikenal():
+        isi = isi_arsip(arsip)
+        for kunci_ in isi:
+            if kunci_.rsplit("/", 1)[-1] != "content.xml":
+                continue
+            akar = kunci_[:-len("content.xml")]
+            f = sidik.get(frozenset((k[len(akar):], v) for k, v in isi.items() if k.startswith(akar)))
+            if f and (f not in hasil or data["date"] > hasil[f]["date"]):
+                hasil[f] = data
+    return hasil
+
+
+def usang(file, utama):
+    """True kalau file yang terbukti terpasang sudah digantikan oleh file utama."""
+    if file["version"] == utama["version"] or file["date"] >= utama["date"] - 86400:
+        return False
+    # paket yang masih ditawarkan (tambahan, varian) bukan versi lama, kecuali nama yang sama sudah diunggah ulang
+    return file["category"] not in BERLAKU or file.get("name") == utama.get("name")
+
+
+# ---------------------------------------------------------------- cek / kait
+
+def tanya_nexus(query, variabel=None):
+    req = urllib.request.Request(
+        API, data=json.dumps({"query": query, "variables": variabel or {}}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "x4mod/1.0"})
+    for percobaan in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                j = json.load(r)
+            break
+        except (OSError, ValueError) as e:
+            if percobaan == 3:
+                sys.exit("Cannot reach Nexus. Check your internet connection." + f" ({e})")
+            time.sleep(percobaan)
+    if j.get("errors"):
+        sys.exit("Nexus refused" + f": {j['errors'][0].get('message')}")
+    return j["data"]
+
+
+def file_nexus(mod_ids, semua=False):
+    """Per mod: file yang masih berlaku (terbaru dulu), termasuk arsip bila semua=True."""
+    ids, hasil = sorted(set(mod_ids)), {}
+    for n in range(0, len(ids), 25):
+        q = " ".join(f"m{int(i)}:modFiles(modId:{int(i)},gameId:2659){{fileId name version category date}}"
+                     for i in ids[n:n + 25])
+        data = tanya_nexus("query{" + q + "}")
+        for i in ids[n:n + 25]:
+            aktif = [f for f in data[f"m{i}"] if semua or f["category"] in BERLAKU]
+            hasil[i] = sorted(aktif, key=lambda f: f["date"], reverse=True)
+    return hasil
+
+
+_isi_tersimpan = None
+
+
+def daftar_isi_tersimpan():
+    global _isi_tersimpan
+    if _isi_tersimpan is None:
+        _isi_tersimpan = baca_json(CONFIG / "isi-cache.json")
+    return _isi_tersimpan
+
+
+def isi_file(file_ids):
+    """Daftar isi file unggahan di Nexus: {fileId: {path: ukuran}}. Kosong kalau belum diindeks."""
+    ids = list(file_ids)
+    simpanan = daftar_isi_tersimpan()
+    hasil = {i: dict(simpanan.get(str(i), {})) for i in ids}
+    sisa = {i: 0 for i in ids if not hasil[i]}  # fileId -> offset halaman berikutnya
+    while sisa:
+        kelompok = list(sisa)[:10]
+        q = " ".join(f"f{int(i)}:modFileContents(filter:{{fileId:{{value:{int(i)},op:EQUALS}},"
+                     f"gameId:{{value:2659,op:EQUALS}}}},offset:{sisa[i]},count:80)"
+                     "{totalCount nodes{filePath fileSize}}" for i in kelompok)
+        data = tanya_nexus("query{" + q + "}")
+        for i in kelompok:
+            h = data[f"f{int(i)}"]
+            for n in h["nodes"]:
+                hasil[i][n["filePath"].replace("\\", "/").lower()] = int(n["fileSize"])
+            sisa[i] += len(h["nodes"])
+            if not h["nodes"] or sisa[i] >= h["totalCount"]:
+                del sisa[i]
+                if hasil[i]:  # yang kosong belum diindeks Nexus; tanya lagi lain kali
+                    simpanan[str(i)] = hasil[i]
+    return hasil
+
+
+def isi_cocok(lokal, arsip):
+    """True kalau semua file sebuah mod di dalam arsip ada di folder dengan ukuran sama."""
+    for kunci in arsip:
+        if kunci.rsplit("/", 1)[-1] != "content.xml":
+            continue
+        akar = kunci[:-len("content.xml")]
+        if all(lokal.get(k[len(akar):]) == v for k, v in arsip.items() if k.startswith(akar)):
+            return True
+    return False
+
+
+def periksa_isi(folder, utama, riwayat):
+    """Bandingkan isi folder terpasang dengan isi file di Nexus.
+
+    "terbaru": sama dengan file yang sekarang; "lama": sama dengan unggahan sebelumnya;
+    "asing": tidak cocok dengan unggahan mana pun; "?": Nexus belum punya daftar isinya.
+    """
+    akar = EXT / folder
+    lokal = {f.relative_to(akar).as_posix().lower(): f.stat().st_size
+             for f in akar.rglob("*") if f.is_file()}
+    baru = [f for f in riwayat
+            if f is utama or (f["category"] in BERLAKU and f["date"] >= utama["date"] - 86400)]
+    isi = isi_file(f["fileId"] for f in baru)
+    if any(isi_cocok(lokal, a) for a in isi.values()):
+        return "terbaru"
+    if not isi.get(utama["fileId"]):
+        return "?"
+    lain = sorted((f for f in riwayat if f not in baru), key=lambda f: f["date"], reverse=True)[:15]
+    isi_lain = isi_file(f["fileId"] for f in lain)
+    if any(isi_cocok(lokal, a) for a in isi_lain.values()):
+        return "lama"
+    return "asing"
+
+
+def build_sama(folder, utama, riwayat):
+    """True kalau tanggal file di dalam folder mod menunjukkan isinya sudah file terbaru.
+
+    Banyak pembuat lupa mengubah versi di content.xml. Zip menyimpan tanggal file, jadi
+    kalau file terbaru di folder dibuat menjelang unggahan file utama, dan tidak ada
+    unggahan lain di antaranya, itulah yang terpasang.
+    """
+    waktu = max((f.stat().st_mtime for f in (EXT / folder).rglob("*") if f.is_file()), default=0)
+    if not utama["date"] - 36 * 3600 <= waktu <= utama["date"] + 24 * 3600:
+        return False
+    # varian yang diunggah bersamaan (berat, rok, dsb.) bagian dari rilis yang sama
+    return not any(waktu <= f["date"] < utama["date"] for f in riwayat
+                   if f["version"] != utama["version"])
+
+
+def file_utama(files):
+    return next((f for f in files if f["category"] == "MAIN"), files[0])
+
+
+def file_cache():
+    return PETA.with_name("nexus-cache.json")
+
+
+def baca_cache():
+    return baca_json(file_cache())
+
+
+def versi_sama(lokal, nexus):
+    a, b = norm_versi(lokal), norm_versi(nexus or "")
+    return bool(a) and a == b
+
+
+def tanda_file(f):
+    return f"{f['version']}@{f['date']}"
+
+
+def arsip_lebih_tua(baru, lama):
+    """Hanya membandingkan kalau kedua nomor versi satu gaya (900 vs 901, 1.4 vs 1.5)."""
+    pola = r"v?\d+(\.\d+)*"
+    if not (re.fullmatch(pola, baru) and re.fullmatch(pola, lama)) or ("." in baru) != ("." in lama):
+        return False
+
+    def angka(v):
+        return [int(n) for n in v.lstrip("v").split(".")]
+
+    return angka(baru) < angka(lama)
+
+
+def baca_tanggal(s):
+    """Tanggal di content.xml ditulis bermacam-macam: 2026-08-13, 2026.01.18, 08/13/2026."""
+    for pola in ("%Y-%m-%d", "%Y.%m.%d", "%m/%d/%Y", "%d/%m/%Y"):
+        try:
+            return dt.datetime.strptime(s, pola).date()
+        except ValueError:
+            pass
+    return None
+
+
+def semua_mod_nexus():
+    q = ('query($o:Int!){mods(filter:{gameDomainName:{value:"x4foundations"}},'
+         'count:80,offset:$o,sort:{createdAt:{direction:ASC}}){totalCount '
+         'nodes{modId name version author updatedAt category uploader{name}}}}')
+    hasil = {}
+
+    def halaman(offset):
+        return tanya_nexus(q, {"o": offset})["mods"]
+
+    def simpan(data):
+        for m in data["nodes"]:
+            hasil[m["modId"]] = m
+        print("\r  " + "fetching the Nexus list" + f" {len(hasil)}/{data['totalCount']}",
+              end="", file=sys.stderr)
+
+    awal = halaman(0)
+    simpan(awal)
+    langkah = len(awal["nodes"])
+    if langkah:
+        with ThreadPoolExecutor(SERENTAK) as kerja:
+            for data in kerja.map(halaman, range(langkah, awal["totalCount"], langkah)):
+                simpan(data)
+    print(file=sys.stderr)
+    return hasil
+
+
+def polos(s):
+    return re.sub(r"[^0-9a-z]", "", s.lower())
+
+
+def penulis_cocok(i, m):
+    a = polos(i["author"])
+    b = [polos(m.get("author") or ""), polos((m.get("uploader") or {}).get("name", ""))]
+    return bool(a) and any(x and (x in a or a in x) for x in b)
+
+
+def kata(s):
+    return set(re.findall(r"[a-z0-9]+", s.lower())) - {"kuertee", "mycu", "ui", "vas", "the", "and", "of", "x4"}
+
+
+def mirip(i, nexus):
+    a = kata(i["name"])
+    nilai = []
+    for m in nexus.values():
+        b = kata(m["name"])
+        if a and b and ("vro" in a) == ("vro" in b) and penulis_cocok(i, m):
+            nilai.append((len(a & b) / len(a | b), m["modId"]))
+    nilai.sort(reverse=True)
+    if nilai and nilai[0][0] >= 0.6 and (len(nilai) == 1 or nilai[1][0] < nilai[0][0]):
+        return nilai[0][1]
+    return None
+
+
+def lokal_lebih_baru(lokal, nexus):
+    """True kalau kedua versi berbentuk desimal dan yang lokal tidak lebih tua."""
+    if not re.fullmatch(r"v?\d+\.\d+", nexus):
+        return False
+    if lokal.isdigit() and len(lokal) >= 3:
+        a = int(lokal) / 100
+    elif re.fullmatch(r"v?\d+(\.\d+)?", lokal):
+        a = float(lokal.lstrip("v"))
+    else:
+        return False
+    return a >= float(nexus.lstrip("v"))
+
+
+def cocokkan(folder, i, indeks):
+    """Cocokkan lewat nama yang sama persis; None kalau tidak ketemu."""
+    tanpa_awalan = re.sub(r"^\s*(\[[^\]]*\]|[^:]{1,15}:( UI:)?)\s*", "", i["name"])
+    for nama in (i["name"], tanpa_awalan, folder):
+        k = indeks.get(polos(nama), [])
+        oleh = [m for m in k if penulis_cocok(i, m)]
+        if len(oleh) == 1:
+            return oleh[0]["modId"]
+    return None
+
+
+def alasan_ragu(status):
+    if status == "asing":
+        return "contents match no file on that page (edited locally, or linked to the wrong page)"
+    return "Nexus has no content list for the newest file yet"
+
+
+def cmd_cek(args):
+    ada = terpasang()
+    nexus = semua_mod_nexus()
+    indeks = {}
+    for m in nexus.values():
+        indeks.setdefault(polos(m["name"]), []).append(m)
+
+    peta = baca_peta()
+    tak_dikenal, update = [], []
+
+    # hubungkan dulu semua mod, supaya daftar filenya bisa diambil sekaligus
+    try:
+        terbukti = terbukti_dari_arsip(ada)
+    except OSError as e:
+        print(f"Could not read the download folder: {e}", file=sys.stderr)
+        terbukti = {}
+    for folder, data in terbukti.items():
+        if "id" not in peta.get(folder, {}):
+            peta.setdefault(folder, {})["id"] = data["modId"]
+    tebakan = {}
+    for folder, i in ada.items():
+        if "id" not in peta.get(folder, {}):
+            mid = cocokkan(folder, i, indeks) or mirip(i, nexus)
+            if mid is not None:
+                tebakan[folder] = mid
+    with ThreadPoolExecutor(SERENTAK) as kerja:
+        halaman = kerja.map(folder_di_halaman, tebakan.values())
+        for (folder, mid), isi_halaman in zip(tebakan.items(), halaman):
+            if isi_halaman is not None and halaman_cocok(folder, isi_halaman):
+                peta.setdefault(folder, {})["id"] = mid
+    riwayat = file_nexus((i for i in (peta.get(f, {}).get("id") for f in ada) if i in nexus), semua=True)
+    semua_file = {mid: [f for f in files if f["category"] in BERLAKU] for mid, files in riwayat.items()}
+    ringkas = {}
+    for mid, files in semua_file.items():
+        ringkas[mid] = dict(kategori=nexus[mid].get("category") or "")
+        if files:
+            u = file_utama(files)
+            ringkas[mid].update(versi=u["version"], tanggal=str(dt.date.fromtimestamp(u["date"])))
+    tulis_json(file_cache(), ringkas)
+
+    calon = []  # (folder, versi, tanggal lokal, batas, mod Nexus, file utama)
+
+    def laporkan(folder, versi, lokal, batas, m, di_nexus, status):
+        # isi yang terbukti lama tetap dilaporkan, apa pun tanggalnya
+        if status != "lama" and batas and di_nexus <= batas:
+            return
+        update.append((di_nexus, folder, versi, dict(m, lokal=str(lokal or "?"), status=status)))
+
+    for folder, i in ada.items():
+        p = peta.get(folder)
+        if p is None or "id" not in p:
+            tak_dikenal.append(folder)
+            continue
+        if not p["id"]:
+            continue
+        m = nexus.get(p["id"])
+        if not m:
+            tak_dikenal.append(folder)
+            continue
+        versi = p.get("versi") or i["version"]
+        tgl = p.get("tanggal") or i["date"]
+        lokal = baca_tanggal(tgl)
+        batas = lokal + dt.timedelta(days=1) if lokal else None
+        files = semua_file.get(p["id"], [])
+        if files:
+            utama = file_utama(files)
+            if p.get("dilihat") == tanda_file(utama):
+                continue
+            # format lama "sudah dicek" (versi halaman): anggap file yang sekarang sudah dilihat
+            if p.get("dilihat") == m["version"] and "@" not in p["dilihat"]:
+                p["dilihat"] = tanda_file(utama)
+                continue
+            bukti = terbukti.get(folder)
+            if bukti and bukti["modId"] == p["id"]:
+                # zipnya masih ada: versi yang terpasang diketahui pasti, tidak perlu menebak
+                if usang(bukti, utama):
+                    laporkan(folder, bukti["version"], dt.date.fromtimestamp(bukti["date"]), batas,
+                             dict(m, version=utama["version"]), dt.date.fromtimestamp(utama["date"]), "lama")
+                continue
+            terpasang_ = (versi, i["version"])
+            if any(versi_sama(v, utama["version"]) for v in terpasang_) or lokal_lebih_baru(versi, utama["version"]):
+                continue
+            # yang terpasang bisa paket pendamping (opsional, atau varian yang diunggah bersamaan)
+            if any(versi_sama(v, f["version"]) for f in files for v in terpasang_
+                   if f["category"] != "MAIN" or f["date"] >= utama["date"] - 86400):
+                continue
+            calon.append((folder, versi, lokal, batas, dict(m, version=utama["version"]), utama))
+        else:
+            if p.get("dilihat") == m["version"]:
+                continue
+            if norm_versi(m["version"]) == norm_versi(versi) or lokal_lebih_baru(versi, m["version"]):
+                continue
+            laporkan(folder, versi, lokal, batas, m, dt.date.fromisoformat(m["updatedAt"][:10]), "?")
+
+    daftar_isi_tersimpan()
+    with ThreadPoolExecutor(SERENTAK) as kerja:
+        status_isi = list(kerja.map(lambda c: periksa_isi(c[0], c[5], riwayat[c[4]["modId"]]), calon))
+    tulis_json(CONFIG / "isi-cache.json", daftar_isi_tersimpan())
+    for (folder, versi, lokal, batas, m, utama), status in zip(calon, status_isi):
+        if status == "terbaru" or (status != "lama" and build_sama(folder, utama, riwayat[m["modId"]])):
+            continue
+        laporkan(folder, versi, lokal, batas, m, dt.date.fromtimestamp(utama["date"]), status)
+    tulis_peta(peta)
+
+    for judul, pasti in (("Confirmed updates", True),
+                         ("Unconfirmed, check by hand", False)):
+        bagian = [u for u in update if (u[3]["status"] == "lama") == pasti]
+        print(f"\n{judul}: {len(bagian)}")
+        for tgl, folder, versi, m in sorted(bagian, key=lambda u: u[0], reverse=True):
+            print(f"  {folder}: {versi} ({m['lokal']}) -> {m['version']} ({tgl})")
+            if not pasti:
+                print("      " + alasan_ragu(m["status"]))
+            print(f"      https://www.nexusmods.com/x4foundations/mods/{m['modId']}?tab=files")
+    hasil = sorted(update, key=lambda u: u[0], reverse=True), tak_dikenal
+    if tak_dikenal:
+        print("\n" + "Not linked to Nexus" + f": {len(tak_dikenal)} " + "(not checked)")
+        if args.semua:
+            for f in tak_dikenal:
+                print(f"  {f}  -  {ada[f]['name']}")
+        else:
+            print("  Show them: x4mod check --all")
+        print("  Link one: x4mod link <folder> <Nexus URL>   (0 = never check)")
+    return hasil
+
+
+def cmd_kait(args):
+    folder = nama_folder_aman(args.mod)
+    if folder not in terpasang():
+        sys.exit("Not an installed mod" + f": {folder}")
+    m = re.search(r"mods/(\d+)", args.nexus) or re.fullmatch(r"(\d+)", args.nexus)
+    lain = "nexusmods.com" in args.nexus and "/x4foundations/" not in args.nexus
+    if not m or lain:
+        sys.exit("Give the Nexus mod page URL or its numeric ID.")
+    peta = baca_peta()
+    if peta.get(folder, {}).get("id") != int(m[1]):
+        peta[folder] = {"id": int(m[1])}  # catatan versi milik kaitan lama tidak berlaku lagi
+        tulis_peta(peta)
+    print(f"{folder} -> {m[1]}")
+    awas = salah_halaman(folder, int(m[1]))
+    if awas:
+        print(awas)
+    return awas
+
+
+def folder_di_halaman(mod_id):
+    """Nama folder mod yang pernah diunggah di sebuah halaman; None kalau tidak bisa ditanyakan."""
+    ada, offset = set(), 0
+    try:
+        while True:
+            h = tanya_nexus(f"query{{modFileContents(filter:{{modId:{{value:{mod_id},op:EQUALS}},"
+                            f"gameId:{{value:2659,op:EQUALS}},fileNameWildcard:{{value:\"content.xml\",op:WILDCARD}}}},"
+                            f"offset:{offset},count:80){{totalCount nodes{{filePath}}}}}}")["modFileContents"]
+            for n in h["nodes"]:
+                bagian = n["filePath"].replace("\\", "/").split("/")
+                if len(bagian) > 1:
+                    ada.add(bagian[-2])
+            offset += len(h["nodes"])
+            if not h["nodes"] or offset >= h["totalCount"]:
+                break
+    except SystemExit:
+        return None
+    return ada
+
+
+def halaman_cocok(folder, ada):
+    """Daftar kosong berarti Nexus tidak punya datanya, jadi tidak bisa dipakai untuk menolak."""
+    return not ada or folder.lower() in (a.lower() for a in ada)
+
+
+def salah_halaman(folder, mod_id):
+    """Peringatan kalau unggahan di halaman itu tidak pernah berisi folder mod ini."""
+    if not mod_id:
+        return ""
+    ada = folder_di_halaman(mod_id)
+    if ada is None or halaman_cocok(folder, ada):
+        return ""
+    return (f"Check this link: page {mod_id} contains the folder "
+            + ", ".join(sorted(ada)[:3]) + f", not {folder}.")
+
+
+def cmd_tandai(args):
+    peta = baca_peta()
+    for folder in args.mod:
+        if not peta.get(folder, {}).get("id"):
+            sys.exit(f"{folder} is not linked to Nexus (see: x4mod check --all)")
+    nexus = semua_mod_nexus()
+    semua_file = file_nexus(peta[f]["id"] for f in args.mod if peta[f]["id"] in nexus)
+    for folder in args.mod:
+        m = nexus.get(peta[folder]["id"])
+        if not m:
+            print("  SKIP" + f" {folder}: " + "not found on Nexus")
+            continue
+        files = semua_file.get(peta[folder]["id"])
+        versi = file_utama(files)["version"] if files else m["version"]
+        peta[folder]["dilihat"] = tanda_file(file_utama(files)) if files else m["version"]
+        print(f"  {folder}: {versi} " + "marked as checked")
+    tulis_peta(peta)
+
+
+def cmd_lokasi(args):
+    baru = {}
+    if args.game:
+        game = Path(args.game).expanduser().resolve()
+        if not game.is_dir():
+            sys.exit("No such folder" + f": {game}")
+        baru["extensions"] = str(game if game.name == "extensions" else game / "extensions")
+    if args.profil:
+        p = Path(args.profil).expanduser().resolve()
+        baru["profil"] = str(p / "content.xml" if p.is_dir() else p)
+    if args.downloads:
+        baru["downloads"] = str(Path(args.downloads).expanduser().resolve())
+    if baru or args.otomatis:
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        simpan = {} if args.otomatis else baca_lokasi()
+        (CONFIG / "lokasi.json").write_text(json.dumps({**simpan, **baru}, indent=1))
+        print("Saved.")
+    ext = tentukan("X4MOD_EXT", "extensions", cari_extensions)
+    profil = tentukan("X4MOD_PROFIL", "profil", cari_profil)
+    unduh = tentukan("X4MOD_DOWNLOADS", "downloads", cari_downloads)
+    for label, p, ada in (("Mod folder", ext, ext.parent.is_dir()),
+                          ("Game profile", profil, bool(profil) and profil.parent.is_dir()),
+                          ("Downloads", unduh, unduh.is_dir())):
+        print(f"{label:12} : {p}" + ("" if ada else "   (MISSING)"))
+
+
+# nama perintah dan opsi versi lama, supaya kebiasaan dan skrip lama tidak rusak
+PERINTAH_LAMA = dict(pasang="install", balik="rollback", lepas="remove", hapus="delete", cek="check", kait="link",
+                     tandai="ignore", aktifkan="enable", matikan="disable", kategori="category", lokasi="where")
+OPSI_LAMA = {"--coba": "--dry-run", "--ya": "--yes", "--paksa": "--force", "--semua": "--all",
+             "--profil": "--profile", "--otomatis": "--auto"}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="x4mod", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def perintah(nama, fungsi, bantuan, **bawaan):
+        s = sub.add_parser(nama, help=bantuan)
+        s.set_defaults(f=fungsi, **bawaan)
+        return s
+
+    s = perintah("install", cmd_pasang,
+                 "install mod archives (default: from ~/Downloads)")
+    s.add_argument("file", nargs="*")
+    s.add_argument("--dry-run", dest="coba", action="store_true", help="show the plan only")
+    s.add_argument("--yes", dest="ya", action="store_true", help="do not ask")
+    s.add_argument("--force", dest="paksa", action="store_true",
+                   help="install even if same or older")
+    perintah("rollback", cmd_balik, "restore the previous version").add_argument("mod")
+    perintah("remove", cmd_lepas, "uninstall (moved to backup)").add_argument("mod")
+    s = perintah("delete", cmd_hapus, "delete a mod and its backups")
+    s.add_argument("mod")
+    s.add_argument("--yes", dest="ya", action="store_true", help="do not ask")
+    s = perintah("check", cmd_cek, "check Nexus for updates")
+    s.add_argument("--all", dest="semua", action="store_true",
+                   help="list mods not linked to Nexus")
+    s = perintah("link", cmd_kait, "link a mod folder to its Nexus page")
+    s.add_argument("mod")
+    s.add_argument("nexus")
+    perintah("ignore", cmd_tandai,
+             "hide an update you have checked").add_argument("mod", nargs="+")
+    perintah("backup", cmd_backup, "back up all installed mods (without DLC) and save games").add_argument(
+        "folder", nargs="?", help="where to save it (default: the last folder used)")
+    perintah("backups", cmd_backups, "list full backups")
+    s = perintah("restore", cmd_restore, "restore mods from a full backup")
+    s.add_argument("backup", help="backup folder (see: x4mod backups)")
+    s.add_argument("--saves", action="store_true", help="restore the save games instead of the mods")
+    s.add_argument("--uninstall-extra", dest="buang", action="store_true", help="uninstall mods that are not in the backup")
+    s.add_argument("--yes", dest="ya", action="store_true", help="do not ask")
+    perintah("deps", cmd_deps, "check dependencies")
+    perintah("enable", cmd_aktif, "enable a mod", aktif=True).add_argument("mod")
+    perintah("disable", cmd_aktif, "disable a mod", aktif=False).add_argument("mod")
+    s = perintah("category", cmd_kategori, "list or set categories")
+    s.add_argument("mod", nargs="?", help="mod folder (or category name)")
+    s.add_argument("nama", metavar="name", nargs="?", help='new category; "" to use Nexus')
+    s = perintah("where", cmd_lokasi, "show or set game locations")
+    s.add_argument("--game", metavar="PATH", help="X4 folder")
+    s.add_argument("--profile", dest="profil", metavar="PATH", help="game profile folder or content.xml")
+    s.add_argument("--downloads", metavar="PATH", help="download folder")
+    s.add_argument("--auto", dest="otomatis", action="store_true",
+                   help="forget settings, detect again")
+    perintah("gui", cmd_gui, "open the graphical interface")
+    argumen = [OPSI_LAMA.get(a, a) for a in sys.argv[1:]]
+    if argumen:
+        argumen[0] = PERINTAH_LAMA.get(argumen[0], argumen[0])
+    args = ap.parse_args(argumen)
+    mengubah = (cmd_pasang, cmd_balik, cmd_lepas, cmd_hapus, cmd_cek, cmd_kait, cmd_tandai, cmd_aktif,
+                cmd_backup, cmd_restore)
+    mengatur = (args.f is cmd_kategori and args.nama is not None) or (
+        args.f is cmd_lokasi and (args.game or args.profil or args.downloads or args.otomatis))
+    with kunci() if args.f in mengubah or mengatur else contextlib.nullcontext():
+        args.f(args)
+
+
+if __name__ == "__main__":
+    main()
